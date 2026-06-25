@@ -1,33 +1,55 @@
+// ============================================================
+//  FIFA World Cup 2026 Dashboard — ESP32 CYD Edition
+//  Hardware : ESP32 CYD (Cheap Yellow Display)
+//  Display  : TFT_eSPI (ILI9341, 320x240)
+//  Touch    : XPT2046 (built-in on CYD)
+//  Data     : football-data.org free API
+//  Tap anywhere to advance pages manually.
+//  Pages also auto-cycle every 10 seconds.
+// ============================================================
+
+#include <SPI.h>
 #include <WiFi.h>
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
-#include <SPI.h>
-#include <Adafruit_GFX.h>
-#include <Adafruit_ILI9341.h>
+#include <time.h>
+#include <TFT_eSPI.h>
+#include <XPT2046_Touchscreen.h>
 
-// ==========================================
-// WI-FI CONFIGURATION
-// ==========================================
-// Enter your Wi-Fi credentials here:
-const char* ssid = "edison science corner";
+// ============================================================
+// WI-FI CREDENTIALS
+// ============================================================
+const char* ssid     = "edison science corner";
 const char* password = "eeeeeeee";
 
-// ==========================================
-// PIN CONFIGURATION (XIAO ESP32S3 Pinout)
-// ==========================================
-// TFT Display control lines
-#define TFT_CS   2   // Connected to D1 (GPIO 2)
-#define TFT_RST  3   // Connected to D2 (GPIO 3)
-#define TFT_DC   4   // Connected to D3 (GPIO 4)
+// ============================================================
+// FOOTBALL-DATA.ORG API KEY
+// Free tier: https://www.football-data.org/client/register
+// ============================================================
+#define FD_API_KEY  "***********************"
 
-// Note: SPI Hardware pins are pre-defined for Seeed Studio XIAO ESP32S3:
-// SCK (Clock):  D8  (GPIO 7)
-// MISO (Data):  D9  (GPIO 8)
-// MOSI (Data):  D10 (GPIO 9)  --> Connect to SDI of display
+// ============================================================
+// CYD TOUCHSCREEN PINS
+// ============================================================
+#define XPT2046_IRQ  35   // T_IRQ
+#define XPT2046_MOSI 32   // T_DIN
+#define XPT2046_MISO 34   // T_OUT
+#define XPT2046_CLK  25   // T_CLK
+#define XPT2046_CS   33   // T_CS
 
-// ==========================================
-// DATA STRUCTURES & VARIABLES
-// ==========================================
+#define SCREEN_WIDTH  320
+#define SCREEN_HEIGHT 240
+
+// ============================================================
+// HARDWARE OBJECTS
+// ============================================================
+TFT_eSPI tft = TFT_eSPI();
+SPIClass touchscreenSPI = SPIClass(VSPI);
+XPT2046_Touchscreen touchscreen(XPT2046_CS, XPT2046_IRQ);
+
+// ============================================================
+// DATA STRUCTURES
+// ============================================================
 struct Match {
   char homeTeam[10];
   char awayTeam[10];
@@ -36,195 +58,293 @@ struct Match {
   char homeScore[6];
   char awayScore[6];
   char status[48];
-  char state[12]; // "pre" (scheduled), "in" (live), "post" (completed)
+  char state[12];   // "pre" | "in" | "post"
 };
 
 struct TeamEntry {
   char abbr[10];
   char displayName[24];
-  int gp;
-  int wins;
-  int draws;
-  int losses;
-  int gd;
-  int pts;
+  int  gp, wins, draws, losses, gd, pts;
 };
 
 struct GroupStanding {
-  char groupName[24];
+  char      groupName[24];
   TeamEntry teams[4];
 };
 
-#define MAX_MATCHES 15
+#define MAX_MATCHES 20
 Match matches[MAX_MATCHES];
-int matchCount = 0;
-int currentMatchIndex = 0;
+int   matchCount        = 0;
+int   currentMatchIndex = 0;
 
-#define MAX_GROUPS 12 // FIFA 2026 has 12 groups
+// Filtered indices
+int liveMatchIndices[MAX_MATCHES];    int liveMatchCount     = 0; int currentLiveIndex     = 0;
+int upcomingMatchIndices[MAX_MATCHES];int upcomingMatchCount = 0; int currentUpcomingIndex = 0;
+int completedMatchIndices[MAX_MATCHES];int completedMatchCount= 0; int currentCompletedIndex= 0;
+
+#define MAX_GROUPS 12
 GroupStanding standings[MAX_GROUPS];
-int groupCount = 0;
+int groupCount        = 0;
 int currentGroupIndex = 0;
 
-// Pages System
-enum Page { PAGE_LIVE, PAGE_RESULTS, PAGE_STANDINGS };
-Page currentPage = PAGE_LIVE;
-int currentPageIndex = 0;
+// ============================================================
+// PAGE SYSTEM
+// ============================================================
+enum Page { PAGE_LIVE, PAGE_UPCOMING, PAGE_RESULTS, PAGE_STANDINGS };
+Page currentPage      = PAGE_LIVE;
+int  currentPageIndex = 0;
 
-// Timers
-unsigned long lastFetchTime = 0;
+// ============================================================
+// TIMERS
+// ============================================================
+unsigned long lastFetchTime          = 0;
 unsigned long lastStandingsFetchTime = 0;
-unsigned long lastPageChangeTime = 0;
+unsigned long lastPageChangeTime     = 0;
 
-const unsigned long fetchInterval = 30000;          // Fetch scores every 30s
-const unsigned long standingsFetchInterval = 300000; // Fetch standings every 5 min
-const unsigned long pageDuration = 10000;            // Cycle page views every 10s
+const unsigned long fetchInterval          = 60000;   // 60 s (1 min)
+const unsigned long standingsFetchInterval = 300000;  // 5 min
+const unsigned long pageDuration           = 10000;   // 10 s auto-cycle
 
-// ==========================================
-// COLOR SYSTEM (16-bit RGB565)
-// ==========================================
+// ============================================================
+// SWIPE DETECTION
+// ============================================================
+bool          wasTouched    = false;
+int           touchStartX   = 0;   // calibrated pixel X at finger-down
+int           touchStartY   = 0;   // calibrated pixel Y at finger-down
+#define SWIPE_THRESHOLD   60   // pixels — movement > this = swipe, else = tap
+
+// ============================================================
+// COLOR THEMES (16-bit RGB565)
+// ============================================================
 struct Theme {
-  uint16_t bg;         // Background color
-  uint16_t cardBg;     // Info Card background color
-  uint16_t border;     // Border / accent color
-  uint16_t textMain;   // Primary text color
-  uint16_t textMuted;  // Subtext / status label color
-  const char* name;    // Human-readable theme name
+  uint16_t    bg, cardBg, border, textMain, textMuted;
+  const char* name;
 };
 
-// 5 premium, modern color themes
 const Theme themes[] = {
-  { 0x0842, 0x18C3, 0x07FF, 0xFFFF, 0x7BEF, "MIDNIGHT NEON" },
-  { 0x1805, 0x280B, 0xF81F, 0xFFFF, 0xBDF7, "CYBERPUNK PURPLE" },
-  { 0x000E, 0x00DF, 0x07E0, 0xEFFF, 0x867F, "OCEAN BREEZE" },
-  { 0x1000, 0x3080, 0xFD00, 0xFFFE, 0xD69A, "SUNSET GOLD" },
-  { 0x0100, 0x1224, 0xAFE0, 0xDFFF, 0x7BEF, "FOREST MOSS" }
+  { 0x0842, 0x18C3, 0x07FF, 0xFFFF, 0x7BEF, "MIDNIGHT NEON"    },
+  { 0x1805, 0x280B, 0xF81F, 0xFFFF, 0xBDF7, "CYBERPUNK PURPLE"  },
+  { 0x000E, 0x00DF, 0x07E0, 0xEFFF, 0x867F, "OCEAN BREEZE"      },
+  { 0x1000, 0x3080, 0xFD00, 0xFFFE, 0xD69A, "SUNSET GOLD"       },
+  { 0x0100, 0x1224, 0xAFE0, 0xDFFF, 0x7BEF, "FOREST MOSS"       },
 };
-
 #define NUM_THEMES (sizeof(themes) / sizeof(Theme))
 int currentThemeIndex = 0;
 
-// Initialize hardware driver
-Adafruit_ILI9341 tft = Adafruit_ILI9341(TFT_CS, TFT_DC, TFT_RST);
-
-// ==========================================
+// ============================================================
 // FUNCTION PROTOTYPES
-// ==========================================
+// ============================================================
 void connectWiFi();
 void fetchWorldCupScores();
 void fetchWorldCupStandings();
 void drawUI();
 void drawLivePage();
+void drawUpcomingPage();
 void drawResultsPage();
 void drawStandingsPage();
 void updateDynamicContent();
 void drawFlag(const char* country, int x, int y, int w, int h);
 void drawCenteredString(const char* buf, int y, int size, uint16_t color, uint16_t bg);
+void advancePage();
+void changeStandingsGroup(int direction);   // +1 = next group, -1 = previous group
+void changeUpcomingMatch(int direction);    // +1 = next match, -1 = previous match
+void changeResultMatch(int direction);      // +1 = next result,-1 = previous result
+void drawSwipeArrows();                     // hint arrows shown on swipeable pages
 
-// ==========================================
+// ============================================================
 // SETUP
-// ==========================================
+// ============================================================
 void setup() {
   Serial.begin(115200);
-  delay(1000);
-  Serial.println("--- Seeed Studio XIAO ESP32S3 World Cup Dashboard ---");
+  delay(500);
+  Serial.println("=== FIFA WC 2026 Dashboard — CYD Edition ===");
 
-  // Initialize display
-  tft.begin();
-  tft.setRotation(1); // Landscape mode (320x240)
-  
-  // Render Wi-Fi connection screen
+  // --- Touch init ---
+  touchscreenSPI.begin(XPT2046_CLK, XPT2046_MISO, XPT2046_MOSI, XPT2046_CS);
+  touchscreen.begin(touchscreenSPI);
+  touchscreen.setRotation(1);
+
+  // --- Display init ---
+  tft.init();
+  tft.setRotation(1);
+
+  // --- WiFi + initial data fetch ---
   connectWiFi();
-
-  // Initial data fetches
   fetchWorldCupScores();
   fetchWorldCupStandings();
-  
-  lastFetchTime = millis();
-  lastStandingsFetchTime = millis();
-  lastPageChangeTime = millis();
 
-  // Render initial dashboard layout
+  lastFetchTime          = millis();
+  lastStandingsFetchTime = millis();
+  lastPageChangeTime     = millis();
+
   drawUI();
 }
 
-// ==========================================
+// ============================================================
 // MAIN LOOP
-// ==========================================
+// ============================================================
 void loop() {
   unsigned long now = millis();
 
-  // 1. Fetch scores periodically from API
+  // ── Touch gesture detection (swipe vs tap) ────────────────
+  bool isTouched = touchscreen.tirqTouched() && touchscreen.touched();
+
+  if (isTouched && !wasTouched) {
+    // Finger just landed — record start position
+    TS_Point p  = touchscreen.getPoint();
+    touchStartX = map(p.x, 200, 3700, 1, SCREEN_WIDTH);
+    touchStartY = map(p.y, 240, 3800, 1, SCREEN_HEIGHT);
+    wasTouched  = true;
+  }
+
+  if (!isTouched && wasTouched) {
+    // Finger just lifted — evaluate gesture
+    TS_Point p   = touchscreen.getPoint();
+    int endX     = map(p.x, 200, 3700, 1, SCREEN_WIDTH);
+    int deltaX   = endX - touchStartX;
+
+    if (abs(deltaX) >= SWIPE_THRESHOLD) {
+      // ── SWIPE detected → navigate within current page ──
+      int dir = (deltaX < 0) ? +1 : -1;   // left = forward, right = back
+      if      (currentPage == PAGE_STANDINGS) changeStandingsGroup(dir);
+      else if (currentPage == PAGE_UPCOMING)  changeUpcomingMatch(dir);
+      else if (currentPage == PAGE_RESULTS)   changeResultMatch(dir);
+      else                                    advancePage();   // LIVE: tap-like
+      lastPageChangeTime = now;
+    } else {
+      // ── TAP (no significant horizontal movement) → next page ──
+      advancePage();
+      lastPageChangeTime = now;
+    }
+
+    wasTouched = false;
+    delay(250);   // debounce after any gesture
+  }
+
+  // 2. Auto-cycle pages every 10 s
+  if (now - lastPageChangeTime >= pageDuration) {
+    advancePage();
+    lastPageChangeTime = now;
+  }
+
+  // 3. Fetch scores every 30 s
   if (now - lastFetchTime >= fetchInterval) {
     fetchWorldCupScores();
     lastFetchTime = now;
   }
 
-  // 2. Fetch standings periodically
+  // 4. Fetch standings every 5 min
   if (now - lastStandingsFetchTime >= standingsFetchInterval) {
     fetchWorldCupStandings();
     lastStandingsFetchTime = now;
   }
 
-  // 3. Cycle dashboard pages every 10 seconds
-  if (now - lastPageChangeTime >= pageDuration) {
-    currentPageIndex = (currentPageIndex + 1) % 3;
-    
-    if (currentPageIndex == 0) {
-      currentPage = PAGE_LIVE;
-      // Cycle current match in rotation
-      if (matchCount > 0) {
-        currentMatchIndex = (currentMatchIndex + 1) % matchCount;
-      }
-    } 
-    else if (currentPageIndex == 1) {
-      currentPage = PAGE_RESULTS;
-    } 
-    else {
-      currentPage = PAGE_STANDINGS;
-      // Cycle current standings group
-      if (groupCount > 0) {
-        currentGroupIndex = (currentGroupIndex + 1) % groupCount;
-      }
-    }
-    
-    // Cycle theme as well for visual variety
-    currentThemeIndex = (currentThemeIndex + 1) % NUM_THEMES;
-    
-    drawUI();
-    lastPageChangeTime = now;
-  }
-
-  // 4. Update dynamic details (uptime, network stats)
+  // 5. Update uptime / refresh counters each second
   updateDynamicContent();
 
   delay(20);
 }
 
-// ==========================================
+// ============================================================
+// PAGE ADVANCE (manual tap OR auto-cycle)
+// ============================================================
+void advancePage() {
+  currentPageIndex = (currentPageIndex + 1) % 4;
+
+  if (currentPageIndex == 0) {
+    currentPage = PAGE_LIVE;
+    if (liveMatchCount > 0)
+      currentLiveIndex = (currentLiveIndex + 1) % liveMatchCount;
+  } else if (currentPageIndex == 1) {
+    currentPage = PAGE_UPCOMING;
+    if (upcomingMatchCount > 0)
+      currentUpcomingIndex = (currentUpcomingIndex + 1) % upcomingMatchCount;
+  } else if (currentPageIndex == 2) {
+    currentPage = PAGE_RESULTS;
+    if (completedMatchCount > 0)
+      currentCompletedIndex = (currentCompletedIndex + 1) % completedMatchCount;
+  } else {
+    currentPage = PAGE_STANDINGS;
+    if (groupCount > 0)
+      currentGroupIndex = (currentGroupIndex + 1) % groupCount;
+  }
+
+  currentThemeIndex = (currentThemeIndex + 1) % NUM_THEMES;
+  drawUI();
+}
+
+// ============================================================
+// CHANGE STANDINGS GROUP  (direction: +1 = next, -1 = prev)
+// ============================================================
+void changeStandingsGroup(int direction) {
+  if (groupCount == 0) return;
+  currentGroupIndex = (currentGroupIndex + direction + groupCount) % groupCount;
+  Serial.print("Standings group -> "); Serial.println(standings[currentGroupIndex].groupName);
+  drawUI();
+}
+
+// ============================================================
+// CHANGE UPCOMING MATCH  (direction: +1 = next, -1 = prev)
+// ============================================================
+void changeUpcomingMatch(int direction) {
+  if (upcomingMatchCount == 0) return;
+  currentUpcomingIndex = (currentUpcomingIndex + direction + upcomingMatchCount) % upcomingMatchCount;
+  Serial.print("Upcoming match -> "); Serial.println(currentUpcomingIndex);
+  drawUI();
+}
+
+// ============================================================
+// CHANGE RESULT MATCH  (direction: +1 = next, -1 = prev)
+// ============================================================
+void changeResultMatch(int direction) {
+  if (completedMatchCount == 0) return;
+  currentCompletedIndex = (currentCompletedIndex + direction + completedMatchCount) % completedMatchCount;
+  Serial.print("Result match -> "); Serial.println(currentCompletedIndex);
+  drawUI();
+}
+
+// ============================================================
+// SWIPE ARROWS  (drawn inside standings card as a UX hint)
+// Drawn by drawStandingsPage() when groupCount > 1
+// ============================================================
+void drawSwipeArrows() {
+  const Theme& t = themes[currentThemeIndex];
+  // Left arrow  ◀  at x=22, centered vertically in card area
+  tft.fillTriangle(22, 100,  32, 92,  32, 108, t.border);
+  // Right arrow ▶  at x=298
+  tft.fillTriangle(298, 100, 288, 92, 288, 108, t.border);
+  // Small hint label
+  tft.setTextSize(1);
+  tft.setTextColor(t.textMuted, t.bg);
+  tft.setCursor(90, 158);
+  tft.print("< swipe to change group >");
+}
+
+// ============================================================
 // WI-FI CONNECTION
-// ==========================================
+// ============================================================
 void connectWiFi() {
-  tft.fillScreen(0x0842); // Midnight Background
+  tft.fillScreen(0x0842);
   tft.drawRoundRect(10, 10, 300, 220, 8, 0x07FF);
-  
+
   tft.setTextSize(2);
-  tft.setTextColor(0xFFFF);
+  tft.setTextColor(0xFFFF, 0x0842);
   tft.setCursor(30, 60);
   tft.print("WiFi Connection");
-  
+
   tft.setTextSize(1);
-  tft.setTextColor(0x7BEF);
+  tft.setTextColor(0x7BEF, 0x0842);
   tft.setCursor(30, 100);
   tft.print("SSID: ");
   tft.print(ssid);
-  
-  tft.setCursor(30, 130);
-  tft.print("Connecting to your local network...");
 
-  Serial.print("Connecting to WiFi ");
+  tft.setCursor(30, 130);
+  tft.print("Connecting...");
+
+  Serial.print("Connecting to WiFi: ");
   Serial.println(ssid);
   WiFi.begin(ssid, password);
-  
+
   int attempts = 0;
   while (WiFi.status() != WL_CONNECTED && attempts < 20) {
     delay(500);
@@ -232,875 +352,654 @@ void connectWiFi() {
     Serial.print(".");
     attempts++;
   }
-  
+
   tft.setCursor(30, 170);
   if (WiFi.status() == WL_CONNECTED) {
-    tft.setTextColor(0x07E0); // Green
-    tft.print("Connected Successfully!");
+    tft.setTextColor(0x07E0, 0x0842);
+    tft.print("Connected!");
     Serial.println("\nWiFi Connected!");
+    // IST = UTC + 5 hours 30 minutes (offset: 19800 seconds)
+    configTime(19800, 0, "pool.ntp.org", "time.nist.gov");
     delay(1500);
   } else {
-    tft.setTextColor(0xFD00); // Orange
-    tft.print("Connection Failed!");
-    tft.setCursor(30, 190);
-    tft.print("Running in offline Demo Mode...");
-    Serial.println("\nWiFi Connection Failed! Booting in offline Demo mode.");
+    tft.setTextColor(0xFD00, 0x0842);
+    tft.print("Failed — Demo Mode");
+    Serial.println("\nWiFi Failed. Running offline demo.");
     delay(3000);
   }
 }
 
-// ==========================================
-// TEAM LOOKUP TABLE (from worldcup26.ir/get/teams)
-// Maps numeric team_id string -> FIFA code & display name
-// Hardcoded to save RAM on ESP32 (avoids a second HTTP round-trip)
-// ==========================================
-struct TeamLookup {
-  const char* id;
-  const char* fifa_code;
-  const char* name_en;
-};
+// ============================================================
+// TEAM LOOKUP TABLE  (team_id -> FIFA code & display name)
+// ============================================================
+struct TeamLookup { const char* id; const char* fifa_code; const char* name_en; };
 
 const TeamLookup teamTable[] = {
-  {"1",  "MEX", "Mexico"},
-  {"2",  "RSA", "S. Africa"},
-  {"3",  "KOR", "S. Korea"},
-  {"4",  "CZE", "Czechia"},
-  {"5",  "CAN", "Canada"},
-  {"6",  "BIH", "Bosnia"},
-  {"7",  "QAT", "Qatar"},
-  {"8",  "SUI", "Switzerland"},
-  {"9",  "BRA", "Brazil"},
-  {"10", "MAR", "Morocco"},
-  {"11", "HAI", "Haiti"},
-  {"12", "SCO", "Scotland"},
-  {"13", "USA", "USA"},
-  {"14", "PAR", "Paraguay"},
-  {"15", "AUS", "Australia"},
-  {"16", "TUR", "Turkey"},
-  {"17", "GER", "Germany"},
-  {"18", "CUW", "Curacao"},
-  {"19", "CIV", "Ivory Coast"},
-  {"20", "ECU", "Ecuador"},
-  {"21", "NED", "Netherlands"},
-  {"22", "JPN", "Japan"},
-  {"23", "SWE", "Sweden"},
-  {"24", "TUN", "Tunisia"},
-  {"25", "BEL", "Belgium"},
-  {"26", "EGY", "Egypt"},
-  {"27", "IRN", "Iran"},
-  {"28", "NZL", "New Zealand"},
-  {"29", "ESP", "Spain"},
-  {"30", "CPV", "Cape Verde"},
-  {"31", "KSA", "Saudi Arabia"},
-  {"32", "URU", "Uruguay"},
-  {"33", "FRA", "France"},
-  {"34", "SEN", "Senegal"},
-  {"35", "IRQ", "Iraq"},
-  {"36", "NOR", "Norway"},
-  {"37", "ARG", "Argentina"},
-  {"38", "ALG", "Algeria"},
-  {"39", "AUT", "Austria"},
-  {"40", "JOR", "Jordan"},
-  {"41", "POR", "Portugal"},
-  {"42", "COD", "DR Congo"},
-  {"43", "UZB", "Uzbekistan"},
-  {"44", "COL", "Colombia"},
-  {"45", "ENG", "England"},
-  {"46", "CRO", "Croatia"},
-  {"47", "GHA", "Ghana"},
-  {"48", "PAN", "Panama"}
+  {"1","MEX","Mexico"},    {"2","RSA","S. Africa"},  {"3","KOR","S. Korea"},
+  {"4","CZE","Czechia"},   {"5","CAN","Canada"},     {"6","BIH","Bosnia"},
+  {"7","QAT","Qatar"},     {"8","SUI","Switzerland"},{"9","BRA","Brazil"},
+  {"10","MAR","Morocco"},  {"11","HAI","Haiti"},     {"12","SCO","Scotland"},
+  {"13","USA","USA"},      {"14","PAR","Paraguay"},  {"15","AUS","Australia"},
+  {"16","TUR","Turkey"},   {"17","GER","Germany"},   {"18","CUW","Curacao"},
+  {"19","CIV","Ivory Coast"},{"20","ECU","Ecuador"}, {"21","NED","Netherlands"},
+  {"22","JPN","Japan"},    {"23","SWE","Sweden"},    {"24","TUN","Tunisia"},
+  {"25","BEL","Belgium"},  {"26","EGY","Egypt"},     {"27","IRN","Iran"},
+  {"28","NZL","New Zealand"},{"29","ESP","Spain"},   {"30","CPV","Cape Verde"},
+  {"31","KSA","Saudi Arabia"},{"32","URU","Uruguay"},{"33","FRA","France"},
+  {"34","SEN","Senegal"},  {"35","IRQ","Iraq"},      {"36","NOR","Norway"},
+  {"37","ARG","Argentina"},{"38","ALG","Algeria"},   {"39","AUT","Austria"},
+  {"40","JOR","Jordan"},   {"41","POR","Portugal"},  {"42","COD","DR Congo"},
+  {"43","UZB","Uzbekistan"},{"44","COL","Colombia"}, {"45","ENG","England"},
+  {"46","CRO","Croatia"},  {"47","GHA","Ghana"},     {"48","PAN","Panama"},
 };
-
 const int TEAM_TABLE_SIZE = sizeof(teamTable) / sizeof(TeamLookup);
 
-// Helper: look up FIFA code by numeric id string
-const char* teamCodeById(const char* id) {
-  for (int i = 0; i < TEAM_TABLE_SIZE; i++) {
-    if (strcmp(teamTable[i].id, id) == 0) return teamTable[i].fifa_code;
-  }
-  return "??";
-}
-
-// Helper: look up display name by numeric id string
-const char* teamNameById(const char* id) {
-  for (int i = 0; i < TEAM_TABLE_SIZE; i++) {
-    if (strcmp(teamTable[i].id, id) == 0) return teamTable[i].name_en;
-  }
-  return "Unknown";
-}
-
-// ==========================================
-// FETCH SCORES FROM worldcup26.ir API
-// Endpoint: GET https://worldcup26.ir/get/games
-// JSON shape:
-// { "games": [ {
-//     "_id": "...",
-//     "home_team": "13", "away_team": "14",
-//     "home_score": 2, "away_score": 1,
-//     "status": "finished",   // "scheduled", "ongoing", "finished"
-//     "date": "2026-06-18T20:00:00.000Z",
-//     "minute": 90
-//   }, ... ]
-// }
-// ==========================================
+// ============================================================
+// FETCH MATCH SCORES
+// ============================================================
 void fetchWorldCupScores() {
   if (WiFi.status() != WL_CONNECTED) {
-    // Offline Demo mode fallback
+    // --- Offline demo fallback ---
     matchCount = 4;
-    strncpy(matches[0].homeTeam, "ARG", sizeof(matches[0].homeTeam) - 1);
-    strncpy(matches[0].awayTeam, "AUT", sizeof(matches[0].awayTeam) - 1);
-    strncpy(matches[0].homeName, "Argentina", sizeof(matches[0].homeName) - 1);
-    strncpy(matches[0].awayName, "Austria", sizeof(matches[0].awayName) - 1);
-    strncpy(matches[0].homeScore, "2", sizeof(matches[0].homeScore) - 1);
-    strncpy(matches[0].awayScore, "1", sizeof(matches[0].awayScore) - 1);
-    strncpy(matches[0].status, "LIVE - 76'", sizeof(matches[0].status) - 1);
-    strncpy(matches[0].state, "in", sizeof(matches[0].state) - 1);
+    strncpy(matches[0].homeTeam,"ARG",9); strncpy(matches[0].awayTeam,"AUT",9);
+    strncpy(matches[0].homeName,"Argentina",31); strncpy(matches[0].awayName,"Austria",31);
+    strncpy(matches[0].homeScore,"2",5); strncpy(matches[0].awayScore,"1",5);
+    strncpy(matches[0].status,"LIVE - 76'",47); strncpy(matches[0].state,"in",11);
 
-    strncpy(matches[1].homeTeam, "FRA", sizeof(matches[1].homeTeam) - 1);
-    strncpy(matches[1].awayTeam, "IRQ", sizeof(matches[1].awayTeam) - 1);
-    strncpy(matches[1].homeName, "France", sizeof(matches[1].homeName) - 1);
-    strncpy(matches[1].awayName, "Iraq", sizeof(matches[1].awayName) - 1);
-    strncpy(matches[1].homeScore, "0", sizeof(matches[1].homeScore) - 1);
-    strncpy(matches[1].awayScore, "0", sizeof(matches[1].awayScore) - 1);
-    strncpy(matches[1].status, "TODAY - 17:00 UTC", sizeof(matches[1].status) - 1);
-    strncpy(matches[1].state, "pre", sizeof(matches[1].state) - 1);
+    strncpy(matches[1].homeTeam,"USA",9); strncpy(matches[1].awayTeam,"MEX",9);
+    strncpy(matches[1].homeName,"USA",31); strncpy(matches[1].awayName,"Mexico",31);
+    strncpy(matches[1].homeScore,"0",5); strncpy(matches[1].awayScore,"0",5);
+    strncpy(matches[1].status,"TODAY 20:00UTC",47); strncpy(matches[1].state,"pre",11);
 
-    strncpy(matches[2].homeTeam, "NOR", sizeof(matches[2].homeTeam) - 1);
-    strncpy(matches[2].awayTeam, "SEN", sizeof(matches[2].awayTeam) - 1);
-    strncpy(matches[2].homeName, "Norway", sizeof(matches[2].homeName) - 1);
-    strncpy(matches[2].awayName, "Senegal", sizeof(matches[2].awayName) - 1);
-    strncpy(matches[2].homeScore, "0", sizeof(matches[2].homeScore) - 1);
-    strncpy(matches[2].awayScore, "0", sizeof(matches[2].awayScore) - 1);
-    strncpy(matches[2].status, "TODAY - 20:00 UTC", sizeof(matches[2].status) - 1);
-    strncpy(matches[2].state, "pre", sizeof(matches[2].state) - 1);
+    strncpy(matches[2].homeTeam,"ESP",9); strncpy(matches[2].awayTeam,"GER",9);
+    strncpy(matches[2].homeName,"Spain",31); strncpy(matches[2].awayName,"Germany",31);
+    strncpy(matches[2].homeScore,"2",5); strncpy(matches[2].awayScore,"0",5);
+    strncpy(matches[2].status,"FULL TIME",47); strncpy(matches[2].state,"post",11);
 
-    strncpy(matches[3].homeTeam, "JOR", sizeof(matches[3].homeTeam) - 1);
-    strncpy(matches[3].awayTeam, "ALG", sizeof(matches[3].awayTeam) - 1);
-    strncpy(matches[3].homeName, "Jordan", sizeof(matches[3].homeName) - 1);
-    strncpy(matches[3].awayName, "Algeria", sizeof(matches[3].awayName) - 1);
-    strncpy(matches[3].homeScore, "3", sizeof(matches[3].homeScore) - 1);
-    strncpy(matches[3].awayScore, "3", sizeof(matches[3].awayScore) - 1);
-    strncpy(matches[3].status, "FULL TIME", sizeof(matches[3].status) - 1);
-    strncpy(matches[3].state, "post", sizeof(matches[3].state) - 1);
-    return;
-  }
+    strncpy(matches[3].homeTeam,"BRA",9); strncpy(matches[3].awayTeam,"JPN",9);
+    strncpy(matches[3].homeName,"Brazil",31); strncpy(matches[3].awayName,"Japan",31);
+    strncpy(matches[3].homeScore,"3",5); strncpy(matches[3].awayScore,"1",5);
+    strncpy(matches[3].status,"FULL TIME",47); strncpy(matches[3].state,"post",11);
+  } else {
+    Serial.println("Fetching WC scores...");
 
-  Serial.println("Fetching World Cup scores from worldcup26.ir...");
-  HTTPClient http;
-  http.begin("https://worldcup26.ir/get/games");
-  http.setTimeout(8000);
-  int httpCode = http.GET();
+    time_t nowTime = time(nullptr);
+    int waitCount = 0;
+    while (nowTime < 10000000 && waitCount < 10) { delay(200); nowTime = time(nullptr); waitCount++; }
 
-  if (httpCode == HTTP_CODE_OK) {
-    String payload = http.getString();
+    char url[180];
+    if (nowTime > 10000000) {
+      time_t yesterday    = nowTime - 86400;
+      time_t dayAfterTmrw = nowTime + 2 * 86400;
+      struct tm* ti;
+      char dateFrom[12], dateTo[12];
+      ti = gmtime(&yesterday);    strftime(dateFrom, sizeof(dateFrom), "%Y-%m-%d", ti);
+      ti = gmtime(&dayAfterTmrw); strftime(dateTo,   sizeof(dateTo),   "%Y-%m-%d", ti);
+      snprintf(url, sizeof(url),
+        "https://api.football-data.org/v4/competitions/WC/matches?dateFrom=%s&dateTo=%s",
+        dateFrom, dateTo);
+    } else {
+      strcpy(url, "https://api.football-data.org/v4/competitions/WC/matches?status=LIVE,IN_PLAY,PAUSED,FINISHED,SCHEDULED,TIMED");
+    }
+
+    HTTPClient http;
+    http.begin(url);
+    http.addHeader("X-Auth-Token", FD_API_KEY);
+    http.setTimeout(10000);
+    int httpCode = http.GET();
+
+    if (httpCode == HTTP_CODE_OK) {
+      String payload = http.getString();
 
 #if ARDUINOJSON_VERSION_MAJOR >= 7
-    JsonDocument doc;
+      JsonDocument filter;
 #else
-    DynamicJsonDocument doc(16384);
+      StaticJsonDocument<512> filter;
 #endif
+      filter["matches"][0]["homeTeam"]["tla"]      = true;
+      filter["matches"][0]["homeTeam"]["shortName"] = true;
+      filter["matches"][0]["awayTeam"]["tla"]      = true;
+      filter["matches"][0]["awayTeam"]["shortName"] = true;
+      filter["matches"][0]["score"]["fullTime"]["home"] = true;
+      filter["matches"][0]["score"]["fullTime"]["away"] = true;
+      filter["matches"][0]["status"]  = true;
+      filter["matches"][0]["minute"]  = true;
+      filter["matches"][0]["utcDate"] = true;
 
-    DeserializationError error = deserializeJson(doc, payload);
+#if ARDUINOJSON_VERSION_MAJOR >= 7
+      JsonDocument doc;
+#else
+      DynamicJsonDocument doc(16384);
+#endif
+      DeserializationError error = deserializeJson(doc, payload, DeserializationOption::Filter(filter));
 
-    if (!error) {
-      JsonArray games = doc["games"].as<JsonArray>();
-      int newCount = 0;
-      Match newMatches[MAX_MATCHES];
+      if (!error) {
+        JsonArray mArr = doc["matches"].as<JsonArray>();
+        int newCount = 0;
+        Match newMatches[MAX_MATCHES];
 
-      for (JsonVariant game : games) {
-        if (newCount >= MAX_MATCHES) break;
+        for (JsonVariant match : mArr) {
+          if (newCount >= MAX_MATCHES) break;
+          Match& m = newMatches[newCount];
+          memset(&m, 0, sizeof(Match));
 
-        Match& m = newMatches[newCount];
-        memset(&m, 0, sizeof(Match));
+          const char* htla  = match["homeTeam"]["tla"].as<const char*>();
+          const char* atla  = match["awayTeam"]["tla"].as<const char*>();
+          const char* hname = match["homeTeam"]["shortName"].as<const char*>();
+          const char* aname = match["awayTeam"]["shortName"].as<const char*>();
 
-        // Resolve team IDs to codes/names using lookup table
-        const char* homeId = game["home_team"].as<const char*>();
-        const char* awayId = game["away_team"].as<const char*>();
-        strncpy(m.homeTeam, teamCodeById(homeId ? homeId : ""), sizeof(m.homeTeam) - 1);
-        strncpy(m.awayTeam, teamCodeById(awayId ? awayId : ""), sizeof(m.awayTeam) - 1);
-        strncpy(m.homeName, teamNameById(homeId ? homeId : ""), sizeof(m.homeName) - 1);
-        strncpy(m.awayName, teamNameById(awayId ? awayId : ""), sizeof(m.awayName) - 1);
+          strncpy(m.homeTeam, htla  ? htla  : "???", sizeof(m.homeTeam)-1);
+          strncpy(m.awayTeam, atla  ? atla  : "???", sizeof(m.awayTeam)-1);
+          strncpy(m.homeName, hname ? hname : "Home",sizeof(m.homeName)-1);
+          strncpy(m.awayName, aname ? aname : "Away",sizeof(m.awayName)-1);
 
-        // Scores
-        int hs = game["home_score"] | 0;
-        int as_ = game["away_score"] | 0;
-        snprintf(m.homeScore, sizeof(m.homeScore), "%d", hs);
-        snprintf(m.awayScore, sizeof(m.awayScore), "%d", as_);
+          int hs  = match["score"]["fullTime"]["home"] | 0;
+          int as_ = match["score"]["fullTime"]["away"] | 0;
+          snprintf(m.homeScore, sizeof(m.homeScore), "%d", hs);
+          snprintf(m.awayScore, sizeof(m.awayScore), "%d", as_);
 
-        // Status: "scheduled" -> pre, "ongoing" -> in, "finished" -> post
-        const char* st = game["status"].as<const char*>();
-        if (st == nullptr || strcmp(st, "scheduled") == 0) {
-          strncpy(m.state, "pre", sizeof(m.state) - 1);
-          // Use date for display
-          const char* dateStr = game["date"].as<const char*>();
-          if (dateStr && strlen(dateStr) >= 16) {
-            // Format: "2026-06-18T20:00:00.000Z" -> show "18 Jun 20:00"
-            char mon[4] = {};
-            int day = 0, hour = 0, min = 0;
-            sscanf(dateStr, "%*d-%*d-%dT%d:%d", &day, &hour, &min);
-            snprintf(m.status, sizeof(m.status), "%02d - %02d:%02dUTC", day, hour, min);
+          const char* st = match["status"].as<const char*>();
+          if (!st) st = "SCHEDULED";
+
+          if (strcmp(st,"IN_PLAY")==0 || strcmp(st,"PAUSED")==0) {
+            strncpy(m.state, "in", sizeof(m.state)-1);
+            int minute = match["minute"] | 0;
+            if (minute > 0) snprintf(m.status, sizeof(m.status), "LIVE - %d'", minute);
+            else            strncpy(m.status, "LIVE", sizeof(m.status)-1);
+          } else if (strcmp(st,"FINISHED")==0) {
+            strncpy(m.state,  "post",      sizeof(m.state)-1);
+            strncpy(m.status, "FULL TIME", sizeof(m.status)-1);
           } else {
-            strncpy(m.status, "UPCOMING", sizeof(m.status) - 1);
+            strncpy(m.state, "pre", sizeof(m.state)-1);
+            const char* utcDate = match["utcDate"].as<const char*>();
+            if (utcDate && strlen(utcDate) >= 16) {
+              // Parse UTC time from API response
+              int day=0, hour=0, min=0, month=0, year=0;
+              sscanf(utcDate, "%d-%d-%dT%d:%d", &year, &month, &day, &hour, &min);
+              // Convert UTC → IST (+5h 30min)
+              min  += 30;
+              hour += 5;
+              if (min  >= 60) { min  -= 60; hour++; }
+              if (hour >= 24) { hour -= 24; day++;  }
+              snprintf(m.status, sizeof(m.status), "%02d/%02d %02d:%02d IST", day, month, hour, min);
+            } else {
+              strncpy(m.status, "UPCOMING", sizeof(m.status)-1);
+            }
           }
-        } else if (strcmp(st, "ongoing") == 0) {
-          strncpy(m.state, "in", sizeof(m.state) - 1);
-          int minute = game["minute"] | 0;
-          if (minute > 0) {
-            snprintf(m.status, sizeof(m.status), "LIVE - %d'", minute);
-          } else {
-            strncpy(m.status, "LIVE", sizeof(m.status) - 1);
-          }
-        } else { // "finished"
-          strncpy(m.state, "post", sizeof(m.state) - 1);
-          strncpy(m.status, "FULL TIME", sizeof(m.status) - 1);
+          newCount++;
         }
-
-        newCount++;
+        matchCount = newCount;
+        memcpy(matches, newMatches, sizeof(Match) * matchCount);
+        if (matchCount > 0) currentMatchIndex = currentMatchIndex % matchCount;
+        else currentMatchIndex = 0;
+        Serial.print("Synced matches: "); Serial.println(matchCount);
+      } else {
+        Serial.print("Parse error: "); Serial.println(error.c_str());
       }
-
-      // Only commit on success
-      matchCount = newCount;
-      memcpy(matches, newMatches, sizeof(Match) * matchCount);
-      // Bound-check currentMatchIndex
-      if (matchCount > 0) currentMatchIndex = currentMatchIndex % matchCount;
-      else currentMatchIndex = 0;
-
-      Serial.print("Synced matches: ");
-      Serial.println(matchCount);
     } else {
-      Serial.print("Scores parse error: ");
-      Serial.println(error.c_str());
+      Serial.print("HTTP error: "); Serial.println(httpCode);
     }
-  } else {
-    Serial.print("Scores HTTP error: ");
-    Serial.println(httpCode);
+    http.end();
   }
-  http.end();
+
+  // Rebuild filtered index arrays
+  liveMatchCount = upcomingMatchCount = completedMatchCount = 0;
+  for (int i = 0; i < matchCount; i++) {
+    if      (strcmp(matches[i].state,"in")   == 0 && liveMatchCount     < MAX_MATCHES) liveMatchIndices[liveMatchCount++]         = i;
+    else if (strcmp(matches[i].state,"pre")  == 0 && upcomingMatchCount < MAX_MATCHES) upcomingMatchIndices[upcomingMatchCount++]  = i;
+    else if (strcmp(matches[i].state,"post") == 0 && completedMatchCount< MAX_MATCHES) completedMatchIndices[completedMatchCount++]= i;
+  }
+  if (liveMatchCount      > 0) currentLiveIndex      = currentLiveIndex      % liveMatchCount;      else currentLiveIndex      = 0;
+  if (upcomingMatchCount  > 0) currentUpcomingIndex  = currentUpcomingIndex  % upcomingMatchCount;  else currentUpcomingIndex  = 0;
+  if (completedMatchCount > 0) currentCompletedIndex = currentCompletedIndex % completedMatchCount; else currentCompletedIndex = 0;
 }
 
-// ==========================================
-// FETCH STANDINGS FROM worldcup26.ir API
-// Endpoint: GET https://worldcup26.ir/get/groups
-// JSON shape:
-// { "groups": [ {
-//     "name": "A",
-//     "teams": [ {
-//       "team_id": "1",
-//       "mp": "2", "w": "2", "d": "0", "l": "0",
-//       "gf": "3", "ga": "0", "gd": "3", "pts": "6"
-//     }, ... ]
-//   }, ... ]
-// }
-// ==========================================
+// ============================================================
+// FETCH STANDINGS
+// ============================================================
 void fetchWorldCupStandings() {
   if (WiFi.status() != WL_CONNECTED) {
-    // Offline Demo fallback
     groupCount = 3;
+    strcpy(standings[0].groupName,"Group A");
+    strcpy(standings[0].teams[0].abbr,"MEX"); strcpy(standings[0].teams[0].displayName,"Mexico");
+    standings[0].teams[0].gp=2;standings[0].teams[0].wins=2;standings[0].teams[0].draws=0;standings[0].teams[0].losses=0;standings[0].teams[0].gd=3;standings[0].teams[0].pts=6;
+    strcpy(standings[0].teams[1].abbr,"KOR"); strcpy(standings[0].teams[1].displayName,"S. Korea");
+    standings[0].teams[1].gp=2;standings[0].teams[1].wins=1;standings[0].teams[1].draws=0;standings[0].teams[1].losses=1;standings[0].teams[1].gd=0;standings[0].teams[1].pts=3;
+    strcpy(standings[0].teams[2].abbr,"CZE"); strcpy(standings[0].teams[2].displayName,"Czechia");
+    standings[0].teams[2].gp=2;standings[0].teams[2].wins=0;standings[0].teams[2].draws=1;standings[0].teams[2].losses=1;standings[0].teams[2].gd=-1;standings[0].teams[2].pts=1;
+    strcpy(standings[0].teams[3].abbr,"RSA"); strcpy(standings[0].teams[3].displayName,"S. Africa");
+    standings[0].teams[3].gp=2;standings[0].teams[3].wins=0;standings[0].teams[3].draws=1;standings[0].teams[3].losses=1;standings[0].teams[3].gd=-2;standings[0].teams[3].pts=1;
 
-    strcpy(standings[0].groupName, "Group A");
-    strcpy(standings[0].teams[0].abbr, "MEX");  strcpy(standings[0].teams[0].displayName, "Mexico");
-    standings[0].teams[0].gp=2; standings[0].teams[0].wins=2; standings[0].teams[0].draws=0; standings[0].teams[0].losses=0; standings[0].teams[0].gd=3; standings[0].teams[0].pts=6;
-    strcpy(standings[0].teams[1].abbr, "KOR");  strcpy(standings[0].teams[1].displayName, "S. Korea");
-    standings[0].teams[1].gp=2; standings[0].teams[1].wins=1; standings[0].teams[1].draws=0; standings[0].teams[1].losses=1; standings[0].teams[1].gd=0; standings[0].teams[1].pts=3;
-    strcpy(standings[0].teams[2].abbr, "CZE");  strcpy(standings[0].teams[2].displayName, "Czechia");
-    standings[0].teams[2].gp=2; standings[0].teams[2].wins=0; standings[0].teams[2].draws=1; standings[0].teams[2].losses=1; standings[0].teams[2].gd=-1; standings[0].teams[2].pts=1;
-    strcpy(standings[0].teams[3].abbr, "RSA");  strcpy(standings[0].teams[3].displayName, "S. Africa");
-    standings[0].teams[3].gp=2; standings[0].teams[3].wins=0; standings[0].teams[3].draws=1; standings[0].teams[3].losses=1; standings[0].teams[3].gd=-2; standings[0].teams[3].pts=1;
+    strcpy(standings[1].groupName,"Group B");
+    strcpy(standings[1].teams[0].abbr,"CAN"); strcpy(standings[1].teams[0].displayName,"Canada");
+    standings[1].teams[0].gp=2;standings[1].teams[0].wins=1;standings[1].teams[0].draws=1;standings[1].teams[0].losses=0;standings[1].teams[0].gd=6;standings[1].teams[0].pts=4;
+    strcpy(standings[1].teams[1].abbr,"SUI"); strcpy(standings[1].teams[1].displayName,"Switzerland");
+    standings[1].teams[1].gp=2;standings[1].teams[1].wins=1;standings[1].teams[1].draws=1;standings[1].teams[1].losses=0;standings[1].teams[1].gd=3;standings[1].teams[1].pts=4;
+    strcpy(standings[1].teams[2].abbr,"BIH"); strcpy(standings[1].teams[2].displayName,"Bosnia");
+    standings[1].teams[2].gp=2;standings[1].teams[2].wins=0;standings[1].teams[2].draws=1;standings[1].teams[2].losses=1;standings[1].teams[2].gd=-3;standings[1].teams[2].pts=1;
+    strcpy(standings[1].teams[3].abbr,"QAT"); strcpy(standings[1].teams[3].displayName,"Qatar");
+    standings[1].teams[3].gp=2;standings[1].teams[3].wins=0;standings[1].teams[3].draws=1;standings[1].teams[3].losses=1;standings[1].teams[3].gd=-6;standings[1].teams[3].pts=1;
 
-    strcpy(standings[1].groupName, "Group B");
-    strcpy(standings[1].teams[0].abbr, "CAN");  strcpy(standings[1].teams[0].displayName, "Canada");
-    standings[1].teams[0].gp=2; standings[1].teams[0].wins=1; standings[1].teams[0].draws=1; standings[1].teams[0].losses=0; standings[1].teams[0].gd=6; standings[1].teams[0].pts=4;
-    strcpy(standings[1].teams[1].abbr, "SUI");  strcpy(standings[1].teams[1].displayName, "Switzerland");
-    standings[1].teams[1].gp=2; standings[1].teams[1].wins=1; standings[1].teams[1].draws=1; standings[1].teams[1].losses=0; standings[1].teams[1].gd=3; standings[1].teams[1].pts=4;
-    strcpy(standings[1].teams[2].abbr, "BIH");  strcpy(standings[1].teams[2].displayName, "Bosnia");
-    standings[1].teams[2].gp=2; standings[1].teams[2].wins=0; standings[1].teams[2].draws=1; standings[1].teams[2].losses=1; standings[1].teams[2].gd=-3; standings[1].teams[2].pts=1;
-    strcpy(standings[1].teams[3].abbr, "QAT");  strcpy(standings[1].teams[3].displayName, "Qatar");
-    standings[1].teams[3].gp=2; standings[1].teams[3].wins=0; standings[1].teams[3].draws=1; standings[1].teams[3].losses=1; standings[1].teams[3].gd=-6; standings[1].teams[3].pts=1;
-
-    strcpy(standings[2].groupName, "Group C");
-    strcpy(standings[2].teams[0].abbr, "BRA");  strcpy(standings[2].teams[0].displayName, "Brazil");
-    standings[2].teams[0].gp=2; standings[2].teams[0].wins=1; standings[2].teams[0].draws=1; standings[2].teams[0].losses=0; standings[2].teams[0].gd=3; standings[2].teams[0].pts=4;
-    strcpy(standings[2].teams[1].abbr, "MAR");  strcpy(standings[2].teams[1].displayName, "Morocco");
-    standings[2].teams[1].gp=2; standings[2].teams[1].wins=1; standings[2].teams[1].draws=1; standings[2].teams[1].losses=0; standings[2].teams[1].gd=1; standings[2].teams[1].pts=4;
-    strcpy(standings[2].teams[2].abbr, "SCO");  strcpy(standings[2].teams[2].displayName, "Scotland");
-    standings[2].teams[2].gp=2; standings[2].teams[2].wins=1; standings[2].teams[2].draws=0; standings[2].teams[2].losses=1; standings[2].teams[2].gd=0; standings[2].teams[2].pts=3;
-    strcpy(standings[2].teams[3].abbr, "HAI");  strcpy(standings[2].teams[3].displayName, "Haiti");
-    standings[2].teams[3].gp=2; standings[2].teams[3].wins=0; standings[2].teams[3].draws=0; standings[2].teams[3].losses=2; standings[2].teams[3].gd=-4; standings[2].teams[3].pts=0;
+    strcpy(standings[2].groupName,"Group C");
+    strcpy(standings[2].teams[0].abbr,"BRA"); strcpy(standings[2].teams[0].displayName,"Brazil");
+    standings[2].teams[0].gp=2;standings[2].teams[0].wins=1;standings[2].teams[0].draws=1;standings[2].teams[0].losses=0;standings[2].teams[0].gd=3;standings[2].teams[0].pts=4;
+    strcpy(standings[2].teams[1].abbr,"MAR"); strcpy(standings[2].teams[1].displayName,"Morocco");
+    standings[2].teams[1].gp=2;standings[2].teams[1].wins=1;standings[2].teams[1].draws=1;standings[2].teams[1].losses=0;standings[2].teams[1].gd=1;standings[2].teams[1].pts=4;
+    strcpy(standings[2].teams[2].abbr,"SCO"); strcpy(standings[2].teams[2].displayName,"Scotland");
+    standings[2].teams[2].gp=2;standings[2].teams[2].wins=1;standings[2].teams[2].draws=0;standings[2].teams[2].losses=1;standings[2].teams[2].gd=0;standings[2].teams[2].pts=3;
+    strcpy(standings[2].teams[3].abbr,"HAI"); strcpy(standings[2].teams[3].displayName,"Haiti");
+    standings[2].teams[3].gp=2;standings[2].teams[3].wins=0;standings[2].teams[3].draws=0;standings[2].teams[3].losses=2;standings[2].teams[3].gd=-4;standings[2].teams[3].pts=0;
     return;
   }
 
-  Serial.println("Fetching group standings from worldcup26.ir...");
+  Serial.println("Fetching WC standings...");
   HTTPClient http;
-  http.begin("https://worldcup26.ir/get/groups");
-  http.setTimeout(8000);
+  http.begin("https://api.football-data.org/v4/competitions/WC/standings");
+  http.addHeader("X-Auth-Token", FD_API_KEY);
+  http.setTimeout(10000);
   int httpCode = http.GET();
 
   if (httpCode == HTTP_CODE_OK) {
     String payload = http.getString();
 
 #if ARDUINOJSON_VERSION_MAJOR >= 7
+    JsonDocument filter;
+#else
+    StaticJsonDocument<512> filter;
+#endif
+    filter["standings"][0]["group"]                       = true;
+    filter["standings"][0]["table"][0]["team"]["tla"]     = true;
+    filter["standings"][0]["table"][0]["team"]["shortName"]= true;
+    filter["standings"][0]["table"][0]["playedGames"]     = true;
+    filter["standings"][0]["table"][0]["won"]             = true;
+    filter["standings"][0]["table"][0]["draw"]            = true;
+    filter["standings"][0]["table"][0]["lost"]            = true;
+    filter["standings"][0]["table"][0]["goalDifference"]  = true;
+    filter["standings"][0]["table"][0]["points"]          = true;
+
+#if ARDUINOJSON_VERSION_MAJOR >= 7
     JsonDocument doc;
 #else
-    DynamicJsonDocument doc(8192);
+    DynamicJsonDocument doc(12288);
 #endif
-
-    DeserializationError error = deserializeJson(doc, payload);
+    DeserializationError error = deserializeJson(doc, payload, DeserializationOption::Filter(filter));
 
     if (!error) {
-      JsonArray groups = doc["groups"].as<JsonArray>();
+      JsonArray standArr = doc["standings"].as<JsonArray>();
       int newGroupCount = 0;
       GroupStanding newStandings[MAX_GROUPS];
       memset(newStandings, 0, sizeof(newStandings));
 
-      for (JsonVariant group : groups) {
+      for (JsonVariant standing : standArr) {
         if (newGroupCount >= MAX_GROUPS) break;
+        const char* grp = standing["group"].as<const char*>();
+        if (!grp) continue;
 
         GroupStanding& gs = newStandings[newGroupCount];
-        const char* gname = group["name"].as<const char*>();
-        snprintf(gs.groupName, sizeof(gs.groupName), "Group %s", gname ? gname : "?");
+        char letter = grp[strlen(grp) - 1];
+        snprintf(gs.groupName, sizeof(gs.groupName), "Group %c", letter);
 
-        JsonArray teams = group["teams"].as<JsonArray>();
+        JsonArray table = standing["table"].as<JsonArray>();
         int teamIdx = 0;
-
-        for (JsonVariant t : teams) {
+        for (JsonVariant row : table) {
           if (teamIdx >= 4) break;
           TeamEntry& te = gs.teams[teamIdx];
-
-          const char* tid = t["team_id"].as<const char*>();
-          strncpy(te.abbr, teamCodeById(tid ? tid : ""), sizeof(te.abbr) - 1);
-          strncpy(te.displayName, teamNameById(tid ? tid : ""), sizeof(te.displayName) - 1);
-
-          // Stats come as strings in this API
-          te.gp     = atoi(t["mp"] | "0");
-          te.wins   = atoi(t["w"]  | "0");
-          te.draws  = atoi(t["d"]  | "0");
-          te.losses = atoi(t["l"]  | "0");
-          te.gd     = atoi(t["gd"] | "0");
-          te.pts    = atoi(t["pts"]| "0");
-
+          const char* tla   = row["team"]["tla"].as<const char*>();
+          const char* sname = row["team"]["shortName"].as<const char*>();
+          strncpy(te.abbr,        tla   ? tla   : "???", sizeof(te.abbr)-1);
+          strncpy(te.displayName, sname ? sname : "???", sizeof(te.displayName)-1);
+          te.gp     = row["playedGames"]    | 0;
+          te.wins   = row["won"]            | 0;
+          te.draws  = row["draw"]           | 0;
+          te.losses = row["lost"]           | 0;
+          te.gd     = row["goalDifference"] | 0;
+          te.pts    = row["points"]         | 0;
           teamIdx++;
         }
         newGroupCount++;
       }
-
-      // Sort teams within each group by pts desc, then gd desc
-      for (int g = 0; g < newGroupCount; g++) {
-        GroupStanding& gs = newStandings[g];
-        int count = 4;
-        for (int i = 0; i < count - 1; i++) {
-          for (int j = i + 1; j < count; j++) {
-            bool swap = (gs.teams[i].pts < gs.teams[j].pts) ||
-                        (gs.teams[i].pts == gs.teams[j].pts && gs.teams[i].gd < gs.teams[j].gd);
-            if (swap) {
-              TeamEntry tmp = gs.teams[i];
-              gs.teams[i] = gs.teams[j];
-              gs.teams[j] = tmp;
-            }
-          }
-        }
-      }
-
-      // Commit only on full success
       groupCount = newGroupCount;
       memcpy(standings, newStandings, sizeof(GroupStanding) * groupCount);
       if (groupCount > 0) currentGroupIndex = currentGroupIndex % groupCount;
       else currentGroupIndex = 0;
-
-      Serial.print("Synced standings groups: ");
-      Serial.println(groupCount);
+      Serial.print("Synced groups: "); Serial.println(groupCount);
     } else {
-      Serial.print("Standings parse error: ");
-      Serial.println(error.c_str());
+      Serial.print("Standings parse error: "); Serial.println(error.c_str());
     }
   } else {
-    Serial.print("Standings HTTP error: ");
-    Serial.println(httpCode);
+    Serial.print("Standings HTTP error: "); Serial.println(httpCode);
   }
   http.end();
 }
 
-// ==========================================
+// ============================================================
 // MAIN UI DRAW ROUTER
-// ==========================================
+// ============================================================
 void drawUI() {
-  const Theme& activeTheme = themes[currentThemeIndex];
+  const Theme& t = themes[currentThemeIndex];
+  tft.fillScreen(t.bg);
 
-  // 1. Clear background
-  tft.fillScreen(activeTheme.bg);
+  // Outer decorative bezel
+  tft.drawRoundRect(4, 4, 312, 232, 8, t.border);
+  tft.drawRoundRect(5, 5, 310, 230, 8, t.border);
 
-  // 2. Draw outer decorative bezel lines
-  tft.drawRoundRect(4, 4, 312, 232, 8, activeTheme.border);
-  tft.drawRoundRect(5, 5, 310, 230, 8, activeTheme.border);
-
-  // 3. Draw Header Title Bar
+  // Header title
   tft.setTextSize(1);
-  tft.setTextColor(activeTheme.textMuted);
+  tft.setTextColor(t.textMuted, t.bg);
   tft.setCursor(16, 16);
-  
-  if (currentPage == PAGE_LIVE) {
-    tft.print("WORLD CUP - TODAY'S FIXTURES");
-  } else if (currentPage == PAGE_RESULTS) {
-    tft.print("WORLD CUP - RECENT RESULTS");
-  } else {
-    char headerStandings[32];
-    if (groupCount > 0) {
-      snprintf(headerStandings, sizeof(headerStandings), "WORLD CUP - %s STANDINGS", standings[currentGroupIndex].groupName);
-    } else {
-      strcpy(headerStandings, "WORLD CUP - GROUP STANDINGS");
-    }
-    tft.print(headerStandings);
-  }
-  
-  // Draw Wi-Fi status dot
-  if (WiFi.status() == WL_CONNECTED) {
-    tft.fillCircle(296, 19, 4, 0x07E0); // Green dot
-  } else {
-    tft.fillCircle(296, 19, 4, 0xF800); // Red dot
-  }
-  tft.drawFastHLine(12, 28, 296, activeTheme.border);
-
-  // 4. Render Page-Specific Content in the Center Area
-  if (currentPage == PAGE_LIVE) {
-    drawLivePage();
-  } else if (currentPage == PAGE_RESULTS) {
-    drawResultsPage();
-  } else {
-    drawStandingsPage();
+  if      (currentPage == PAGE_LIVE)     tft.print("WORLD CUP 2026 - LIVE SCORES");
+  else if (currentPage == PAGE_UPCOMING) tft.print("WORLD CUP 2026 - UPCOMING FIXTURES");
+  else if (currentPage == PAGE_RESULTS)  tft.print("WORLD CUP 2026 - RECENT RESULTS");
+  else {
+    char hdr[36];
+    if (groupCount > 0) snprintf(hdr, sizeof(hdr), "WORLD CUP 2026 - %s STANDINGS", standings[currentGroupIndex].groupName);
+    else strcpy(hdr, "WORLD CUP 2026 - GROUP STANDINGS");
+    tft.print(hdr);
   }
 
-  // 5. Draw Bottom Info Panels
+  // Wi-Fi status dot
+  if (WiFi.status() == WL_CONNECTED) tft.fillCircle(296, 19, 4, 0x07E0);
+  else                                tft.fillCircle(296, 19, 4, 0xF800);
+
+  // "TAP" hint icon (small touch hand indicator, top-right area)
+  tft.setTextColor(t.textMuted, t.bg);
+  tft.setCursor(272, 9);
+  tft.print("TAP>");
+
+  // Header divider
+  tft.drawFastHLine(12, 28, 296, t.border);
+
+  // Page content
+  if      (currentPage == PAGE_LIVE)      drawLivePage();
+  else if (currentPage == PAGE_UPCOMING)  drawUpcomingPage();
+  else if (currentPage == PAGE_RESULTS)   drawResultsPage();
+  else                                    drawStandingsPage();
+
+  // Bottom status cards
   int statusY = 168;
   int statusH = 56;
-  
-  // Left Bottom Card: Match/Group index info
-  tft.fillRoundRect(16, statusY, 138, statusH, 6, activeTheme.cardBg);
-  tft.drawRoundRect(16, statusY, 138, statusH, 6, activeTheme.border);
-  
+
+  // Left card: match/group counter
+  tft.fillRoundRect(16, statusY, 138, statusH, 6, t.cardBg);
+  tft.drawRoundRect(16, statusY, 138, statusH, 6, t.border);
   tft.setTextSize(1);
-  tft.setTextColor(activeTheme.textMuted);
+  tft.setTextColor(t.textMuted, t.cardBg);
   tft.setCursor(24, statusY + 12);
   tft.print("VIEW STATE:");
-  
-  tft.setTextColor(activeTheme.textMain);
+  tft.setTextColor(t.textMain, t.cardBg);
   tft.setCursor(24, statusY + 30);
-  
-  if (currentPage == PAGE_LIVE) {
-    if (matchCount > 0) {
-      char matchIndexStr[16];
-      snprintf(matchIndexStr, sizeof(matchIndexStr), "MATCH %d OF %d", currentMatchIndex + 1, matchCount);
-      tft.print(matchIndexStr);
-    } else {
-      tft.print("0 MATCHES");
-    }
-  } 
-  else if (currentPage == PAGE_RESULTS) {
-    tft.print("MATCH RESULTS");
-  } 
-  else {
-    if (groupCount > 0) {
-      char groupIndexStr[16];
-      snprintf(groupIndexStr, sizeof(groupIndexStr), "GROUP %d OF %d", currentGroupIndex + 1, groupCount);
-      tft.print(groupIndexStr);
-    } else {
-      tft.print("0 GROUPS");
-    }
-  }
+  if      (currentPage == PAGE_LIVE)     { char s[18]; snprintf(s,sizeof(s),"LIVE %d OF %d",currentLiveIndex+1,max(1,liveMatchCount)); tft.print(liveMatchCount>0 ? s : (char*)"NO LIVE GAMES"); }
+  else if (currentPage == PAGE_UPCOMING) { char s[20]; snprintf(s,sizeof(s),"UPCOMING %d OF %d",currentUpcomingIndex+1,max(1,upcomingMatchCount)); tft.print(upcomingMatchCount>0 ? s : (char*)"NO UPCOMING"); }
+  else if (currentPage == PAGE_RESULTS)  { char s[18]; snprintf(s,sizeof(s),"RESULT %d OF %d",currentCompletedIndex+1,max(1,completedMatchCount)); tft.print(completedMatchCount>0 ? s : (char*)"NO RESULTS"); }
+  else                                   { char s[16]; snprintf(s,sizeof(s),"GROUP %d OF %d",currentGroupIndex+1,max(1,groupCount)); tft.print(groupCount>0 ? s : (char*)"0 GROUPS"); }
 
-  // Right Bottom Card: Network Info / Last update
-  tft.fillRoundRect(166, statusY, 138, statusH, 6, activeTheme.cardBg);
-  tft.drawRoundRect(166, statusY, 138, statusH, 6, activeTheme.border);
-  
+  // Right card: network info
+  tft.fillRoundRect(166, statusY, 138, statusH, 6, t.cardBg);
+  tft.drawRoundRect(166, statusY, 138, statusH, 6, t.border);
   tft.setTextSize(1);
-  tft.setTextColor(activeTheme.textMuted);
+  tft.setTextColor(t.textMuted, t.cardBg);
   tft.setCursor(174, statusY + 12);
   tft.print("NETWORK STATE:");
-  
-  tft.setTextColor(activeTheme.textMain);
+  tft.setTextColor(t.textMain, t.cardBg);
   tft.setCursor(174, statusY + 30);
-  if (WiFi.status() == WL_CONNECTED) {
-    tft.print("ONLINE (WiFi)");
-  } else {
-    tft.print("DEMO MODE");
-  }
+  tft.print(WiFi.status() == WL_CONNECTED ? "ONLINE (WiFi)" : "DEMO MODE");
 }
 
-// ==========================================
-// PAGE 1: TODAY'S MATCHES
-// ==========================================
+// ============================================================
+// PAGE 1: LIVE MATCHES
+// ============================================================
 void drawLivePage() {
-  const Theme& activeTheme = themes[currentThemeIndex];
+  const Theme& t = themes[currentThemeIndex];
   int cardY = 38;
-  
-  tft.fillRoundRect(16, cardY, 288, 120, 6, activeTheme.cardBg);
-  tft.drawRoundRect(16, cardY, 288, 120, 6, activeTheme.border);
+  tft.fillRoundRect(16, cardY, 288, 120, 6, t.cardBg);
+  tft.drawRoundRect(16, cardY, 288, 120, 6, t.border);
 
-  if (matchCount == 0) {
-    drawCenteredString("NO ACTIVE GAMES", cardY + 36, 2, activeTheme.textMain, activeTheme.cardBg);
-    drawCenteredString("Check World Cup fixtures later", cardY + 70, 1, activeTheme.textMuted, activeTheme.cardBg);
+  if (liveMatchCount == 0) {
+    drawCenteredString("NO ACTIVE GAMES",           cardY + 36, 2, t.textMain,  t.cardBg);
+    drawCenteredString("Check upcoming or results", cardY + 70, 1, t.textMuted, t.cardBg);
   } else {
-    const Match& m = matches[currentMatchIndex];
-
-    // Left Team Flag (30x20)
+    const Match& m = matches[liveMatchIndices[currentLiveIndex]];
     drawFlag(m.homeTeam, 32, cardY + 22, 30, 20);
+    tft.setTextSize(3); tft.setTextColor(t.textMain, t.cardBg);
+    tft.setCursor(68, cardY + 22); tft.print(m.homeTeam);
+    int homeNameX = max(20, (int)(64 - strlen(m.homeName)*6/2));
+    tft.setTextSize(1); tft.setTextColor(t.textMuted, t.cardBg);
+    tft.setCursor(homeNameX, cardY + 62); tft.print(m.homeName);
 
-    // Left Team Abbreviation (Size 3)
-    tft.setTextSize(3);
-    tft.setTextColor(activeTheme.textMain, activeTheme.cardBg);
-    tft.setCursor(68, cardY + 22);
-    tft.print(m.homeTeam);
-
-    // Left Team Full Name (Size 1)
-    int homeNameX = 64 - (strlen(m.homeName) * 6) / 2;
-    if (homeNameX < 20) homeNameX = 20;
-    tft.setTextSize(1);
-    tft.setTextColor(activeTheme.textMuted, activeTheme.cardBg);
-    tft.setCursor(homeNameX, cardY + 62);
-    tft.print(m.homeName);
-
-    // Right Team Flag (30x20)
     drawFlag(m.awayTeam, 258, cardY + 22, 30, 20);
+    tft.setTextSize(3); tft.setTextColor(t.textMain, t.cardBg);
+    tft.setCursor(202, cardY + 22); tft.print(m.awayTeam);
+    int awayNameX = max(166, (int)(256 - strlen(m.awayName)*6/2));
+    tft.setTextSize(1); tft.setTextColor(t.textMuted, t.cardBg);
+    tft.setCursor(awayNameX, cardY + 62); tft.print(m.awayName);
 
-    // Right Team Abbreviation (Size 3)
-    tft.setTextSize(3);
-    tft.setTextColor(activeTheme.textMain, activeTheme.cardBg);
-    tft.setCursor(202, cardY + 22);
-    tft.print(m.awayTeam);
-
-    // Right Team Full Name (Size 1)
-    int awayNameX = 256 - (strlen(m.awayName) * 6) / 2;
-    if (awayNameX < 166) awayNameX = 166;
-    tft.setTextSize(1);
-    tft.setTextColor(activeTheme.textMuted, activeTheme.cardBg);
-    tft.setCursor(awayNameX, cardY + 62);
-    tft.print(m.awayName);
-
-    // Center Score / VS
-    if (strcmp(m.state, "pre") == 0) {
-      drawCenteredString("VS", cardY + 24, 3, activeTheme.border, activeTheme.cardBg);
-    } else {
-      char scoreStr[16];
-      snprintf(scoreStr, sizeof(scoreStr), "%s-%s", m.homeScore, m.awayScore);
-      drawCenteredString(scoreStr, cardY + 22, 3, activeTheme.textMain, activeTheme.cardBg);
-    }
-
-    // Match Status Badge
-    drawCenteredString(m.status, cardY + 86, 1, activeTheme.border, activeTheme.cardBg);
+    char scoreStr[16];
+    snprintf(scoreStr, sizeof(scoreStr), "%s-%s", m.homeScore, m.awayScore);
+    drawCenteredString(scoreStr, cardY + 22, 3, t.textMain, t.cardBg);
+    drawCenteredString(m.status, cardY + 86, 1, t.border,   t.cardBg);
   }
 }
 
-// ==========================================
-// PAGE 2: RECENT RESULTS
-// ==========================================
-void drawResultsPage() {
-  const Theme& activeTheme = themes[currentThemeIndex];
+// ============================================================
+// PAGE 2: UPCOMING FIXTURES
+// ============================================================
+void drawUpcomingPage() {
+  const Theme& t = themes[currentThemeIndex];
   int cardY = 38;
-  
-  tft.fillRoundRect(16, cardY, 288, 120, 6, activeTheme.cardBg);
-  tft.drawRoundRect(16, cardY, 288, 120, 6, activeTheme.border);
+  tft.fillRoundRect(16, cardY, 288, 120, 6, t.cardBg);
+  tft.drawRoundRect(16, cardY, 288, 120, 6, t.border);
 
-  // Filter completed matches
-  int completedIndices[MAX_MATCHES];
-  int completedCount = 0;
-  
-  for (int i = 0; i < matchCount; i++) {
-    if (strcmp(matches[i].state, "post") == 0) {
-      completedIndices[completedCount++] = i;
-    }
-  }
-
-  if (completedCount == 0) {
-    drawCenteredString("NO RECENT RESULTS", cardY + 36, 2, activeTheme.textMain, activeTheme.cardBg);
-    drawCenteredString("Today's games have not finished yet", cardY + 70, 1, activeTheme.textMuted, activeTheme.cardBg);
+  if (upcomingMatchCount == 0) {
+    drawCenteredString("NO UPCOMING GAMES",         cardY + 36, 2, t.textMain,  t.cardBg);
+    drawCenteredString("Check standings or results",cardY + 70, 1, t.textMuted, t.cardBg);
   } else {
-    // Show up to 4 completed matches
-    int limit = (completedCount > 4) ? 4 : completedCount;
-    int rowY = cardY + 12;
-    
-    for (int i = 0; i < limit; i++) {
-      const Match& m = matches[completedIndices[i]];
-      
-      // Home Flag (16x11)
-      drawFlag(m.homeTeam, 24, rowY - 1, 16, 11);
-      
-      // Home Code
-      tft.setTextSize(1);
-      tft.setTextColor(activeTheme.textMain, activeTheme.cardBg);
-      tft.setCursor(46, rowY + 1);
-      tft.print(m.homeTeam);
-      
-      // Score
-      char scoreStr[16];
-      snprintf(scoreStr, sizeof(scoreStr), "%s - %s", m.homeScore, m.awayScore);
-      tft.setTextSize(1);
-      tft.setTextColor(activeTheme.textMain, activeTheme.cardBg);
-      int scoreX = 160 - (strlen(scoreStr) * 6) / 2;
-      tft.setCursor(scoreX - 15, rowY + 1);
-      tft.print(scoreStr);
-      
-      // FT indicator
-      tft.setTextColor(activeTheme.border, activeTheme.cardBg);
-      tft.setCursor(185, rowY + 1);
-      tft.print("FT");
-      
-      // Away Code
-      tft.setTextColor(activeTheme.textMain, activeTheme.cardBg);
-      tft.setCursor(224, rowY + 1);
-      tft.print(m.awayTeam);
-      
-      // Away Flag (16x11)
-      drawFlag(m.awayTeam, 280, rowY - 1, 16, 11);
-      
-      rowY += 25;
-    }
+    const Match& m = matches[upcomingMatchIndices[currentUpcomingIndex]];
+    drawFlag(m.homeTeam, 32, cardY + 22, 30, 20);
+    tft.setTextSize(3); tft.setTextColor(t.textMain, t.cardBg);
+    tft.setCursor(68, cardY + 22); tft.print(m.homeTeam);
+    int homeNameX = max(20, (int)(64 - strlen(m.homeName)*6/2));
+    tft.setTextSize(1); tft.setTextColor(t.textMuted, t.cardBg);
+    tft.setCursor(homeNameX, cardY + 62); tft.print(m.homeName);
+
+    drawFlag(m.awayTeam, 258, cardY + 22, 30, 20);
+    tft.setTextSize(3); tft.setTextColor(t.textMain, t.cardBg);
+    tft.setCursor(202, cardY + 22); tft.print(m.awayTeam);
+    int awayNameX = max(166, (int)(256 - strlen(m.awayName)*6/2));
+    tft.setTextSize(1); tft.setTextColor(t.textMuted, t.cardBg);
+    tft.setCursor(awayNameX, cardY + 62); tft.print(m.awayName);
+
+    drawCenteredString("VS",     cardY + 24, 3, t.border,   t.cardBg);
+    drawCenteredString(m.status, cardY + 86, 1, t.border,   t.cardBg);
+
+    if (upcomingMatchCount > 1) drawSwipeArrows();
   }
 }
 
-// ==========================================
-// PAGE 3: GROUP STANDINGS
-// ==========================================
-void drawStandingsPage() {
-  const Theme& activeTheme = themes[currentThemeIndex];
+// ============================================================
+// PAGE 3: RECENT RESULTS
+// ============================================================
+void drawResultsPage() {
+  const Theme& t = themes[currentThemeIndex];
   int cardY = 38;
-  
-  tft.fillRoundRect(16, cardY, 288, 120, 6, activeTheme.cardBg);
-  tft.drawRoundRect(16, cardY, 288, 120, 6, activeTheme.border);
+  tft.fillRoundRect(16, cardY, 288, 120, 6, t.cardBg);
+  tft.drawRoundRect(16, cardY, 288, 120, 6, t.border);
+
+  if (completedMatchCount == 0) {
+    drawCenteredString("NO RECENT RESULTS",      cardY + 36, 2, t.textMain,  t.cardBg);
+    drawCenteredString("Games not finished yet", cardY + 70, 1, t.textMuted, t.cardBg);
+  } else {
+    const Match& m = matches[completedMatchIndices[currentCompletedIndex]];
+    drawFlag(m.homeTeam, 32, cardY + 22, 30, 20);
+    tft.setTextSize(3); tft.setTextColor(t.textMain, t.cardBg);
+    tft.setCursor(68, cardY + 22); tft.print(m.homeTeam);
+    int homeNameX = max(20, (int)(64 - strlen(m.homeName)*6/2));
+    tft.setTextSize(1); tft.setTextColor(t.textMuted, t.cardBg);
+    tft.setCursor(homeNameX, cardY + 62); tft.print(m.homeName);
+
+    drawFlag(m.awayTeam, 258, cardY + 22, 30, 20);
+    tft.setTextSize(3); tft.setTextColor(t.textMain, t.cardBg);
+    tft.setCursor(202, cardY + 22); tft.print(m.awayTeam);
+    int awayNameX = max(166, (int)(256 - strlen(m.awayName)*6/2));
+    tft.setTextSize(1); tft.setTextColor(t.textMuted, t.cardBg);
+    tft.setCursor(awayNameX, cardY + 62); tft.print(m.awayName);
+
+    char scoreStr[16];
+    snprintf(scoreStr, sizeof(scoreStr), "%s-%s", m.homeScore, m.awayScore);
+    drawCenteredString(scoreStr, cardY + 22, 3, t.textMain, t.cardBg);
+    drawCenteredString(m.status, cardY + 86, 1, t.border,   t.cardBg);
+
+    if (completedMatchCount > 1) drawSwipeArrows();
+  }
+}
+
+// ============================================================
+// PAGE 4: GROUP STANDINGS
+// ============================================================
+void drawStandingsPage() {
+  const Theme& t = themes[currentThemeIndex];
+  int cardY = 38;
+  tft.fillRoundRect(16, cardY, 288, 120, 6, t.cardBg);
+  tft.drawRoundRect(16, cardY, 288, 120, 6, t.border);
 
   if (groupCount == 0) {
-    drawCenteredString("NO STANDINGS DATA", cardY + 36, 2, activeTheme.textMain, activeTheme.cardBg);
-    drawCenteredString("Standings are loading...", cardY + 70, 1, activeTheme.textMuted, activeTheme.cardBg);
+    drawCenteredString("NO STANDINGS DATA",    cardY + 36, 2, t.textMain,  t.cardBg);
+    drawCenteredString("Standings loading...", cardY + 70, 1, t.textMuted, t.cardBg);
   } else {
     const GroupStanding& gs = standings[currentGroupIndex];
-    
-    // Draw Table Headers
-    tft.setTextSize(1);
-    tft.setTextColor(activeTheme.textMuted, activeTheme.cardBg);
-    tft.setCursor(22, cardY + 10);  tft.print("P");
-    tft.setCursor(64, cardY + 10);  tft.print("TEAM");
-    tft.setCursor(130, cardY + 10); tft.print("GP");
-    tft.setCursor(154, cardY + 10); tft.print("W");
-    tft.setCursor(178, cardY + 10); tft.print("D");
-    tft.setCursor(202, cardY + 10); tft.print("L");
-    tft.setCursor(230, cardY + 10); tft.print("GD");
-    tft.setCursor(266, cardY + 10); tft.print("PTS");
+    tft.setTextSize(1); tft.setTextColor(t.textMuted, t.cardBg);
+    tft.setCursor(22, cardY+10); tft.print("P");
+    tft.setCursor(64, cardY+10); tft.print("TEAM");
+    tft.setCursor(130,cardY+10); tft.print("GP");
+    tft.setCursor(154,cardY+10); tft.print("W");
+    tft.setCursor(178,cardY+10); tft.print("D");
+    tft.setCursor(202,cardY+10); tft.print("L");
+    tft.setCursor(230,cardY+10); tft.print("GD");
+    tft.setCursor(266,cardY+10); tft.print("PTS");
+    tft.drawFastHLine(20, cardY+22, 280, t.border);
 
-    // Divider line
-    tft.drawFastHLine(20, cardY + 22, 280, activeTheme.border);
-
-    // Draw the 4 teams
     int rowY = cardY + 28;
     for (int i = 0; i < 4; i++) {
       const TeamEntry& te = gs.teams[i];
-      
-      // Position index
-      tft.setTextSize(1);
-      tft.setTextColor(activeTheme.textMuted, activeTheme.cardBg);
-      tft.setCursor(22, rowY + 2);
-      tft.print(i + 1);
-
-      // Flag (16x11)
-      drawFlag(te.abbr, 40, rowY + 1, 16, 11);
-
-      // Team Abbr
-      tft.setTextColor(activeTheme.textMain, activeTheme.cardBg);
-      tft.setCursor(64, rowY + 2);
-      tft.print(te.abbr);
-
-      // Stats
-      tft.setCursor(130, rowY + 2); tft.print(te.gp);
-      tft.setCursor(154, rowY + 2); tft.print(te.wins);
-      tft.setCursor(178, rowY + 2); tft.print(te.draws);
-      tft.setCursor(202, rowY + 2); tft.print(te.losses);
-      
-      tft.setCursor(230, rowY + 2);
-      if (te.gd > 0) tft.print("+");
-      tft.print(te.gd);
-      
-      // Highlight Points in Accent/Border Color
-      tft.setTextColor(activeTheme.border, activeTheme.cardBg);
-      tft.setCursor(266, rowY + 2); 
-      tft.print(te.pts);
-      
+      tft.setTextColor(t.textMuted, t.cardBg); tft.setCursor(22, rowY+2); tft.print(i+1);
+      drawFlag(te.abbr, 40, rowY+1, 16, 11);
+      tft.setTextColor(t.textMain, t.cardBg);
+      tft.setCursor(64,  rowY+2); tft.print(te.abbr);
+      tft.setCursor(130, rowY+2); tft.print(te.gp);
+      tft.setCursor(154, rowY+2); tft.print(te.wins);
+      tft.setCursor(178, rowY+2); tft.print(te.draws);
+      tft.setCursor(202, rowY+2); tft.print(te.losses);
+      tft.setCursor(230, rowY+2); if(te.gd>0) tft.print("+"); tft.print(te.gd);
+      tft.setTextColor(t.border, t.cardBg);
+      tft.setCursor(266, rowY+2); tft.print(te.pts);
       rowY += 22;
     }
+
+    // Draw swipe arrows when multiple groups exist
+    if (groupCount > 1) drawSwipeArrows();
   }
 }
 
-// ==========================================
-// UPDATE DYNAMIC INFO (UPTIME/SYNC)
-// ==========================================
+// ============================================================
+// DYNAMIC CONTENT (uptime + refresh counters)
+// ============================================================
 void updateDynamicContent() {
-  const Theme& activeTheme = themes[currentThemeIndex];
+  const Theme& t = themes[currentThemeIndex];
   static unsigned long lastUptimeDraw = 0;
   unsigned long now = millis();
+  if (now - lastUptimeDraw < 1000) return;
+  lastUptimeDraw = now;
 
-  // Update once per second
-  if (now - lastUptimeDraw >= 1000) {
-    lastUptimeDraw = now;
-    int statusY = 168;
-    
-    // Draw Uptime text at bottom of left card
-    tft.setTextSize(1);
-    tft.setTextColor(activeTheme.textMuted, activeTheme.cardBg);
-    tft.setCursor(24, statusY + 44);
-    tft.print("UP: ");
-    tft.setTextColor(activeTheme.textMain, activeTheme.cardBg);
-    
-    char upStr[16];
-    snprintf(upStr, sizeof(upStr), "%lus  ", now / 1000);
-    tft.print(upStr);
+  int statusY = 168;
+  tft.setTextSize(1);
+  tft.setTextColor(t.textMuted, t.cardBg); tft.setCursor(24,  statusY+44); tft.print("UP: ");
+  tft.setTextColor(t.textMain,  t.cardBg);
+  char upStr[16]; snprintf(upStr, sizeof(upStr), "%lus  ", now/1000); tft.print(upStr);
 
-    // Draw last update time info at bottom of right card
-    tft.setTextColor(activeTheme.textMuted, activeTheme.cardBg);
-    tft.setCursor(174, statusY + 44);
-    tft.print("REFRESH: ");
-    tft.setTextColor(activeTheme.textMain, activeTheme.cardBg);
-    
-    char refreshStr[16];
-    if (WiFi.status() == WL_CONNECTED) {
-      unsigned long secondsSinceFetch = (now - lastFetchTime) / 1000;
-      snprintf(refreshStr, sizeof(refreshStr), "%lus ago  ", secondsSinceFetch);
-    } else {
-      tft.print("OFFLINE  ");
-      return;
-    }
-    tft.print(refreshStr);
+  tft.setTextColor(t.textMuted, t.cardBg); tft.setCursor(174, statusY+44); tft.print("REFRESH: ");
+  tft.setTextColor(t.textMain,  t.cardBg);
+  if (WiFi.status() == WL_CONNECTED) {
+    char rStr[16]; snprintf(rStr, sizeof(rStr), "%lus ago  ", (now-lastFetchTime)/1000); tft.print(rStr);
+  } else {
+    tft.print("OFFLINE  ");
   }
 }
 
-// ==========================================
-// COUNTRY VECTOR FLAGS RENDER ENGINE
-// ==========================================
+// ============================================================
+// VECTOR FLAG RENDERER
+// ============================================================
 void drawFlag(const char* country, int x, int y, int w, int h) {
-  // Outline border
-  tft.drawRect(x, y, w, h, 0x5AEB); // Dark grey border
-  
-  // Fill base background (White by default to avoid bleed)
-  tft.fillRect(x + 1, y + 1, w - 2, h - 2, 0xFFFF);
-  
-  if (strcmp(country, "ARG") == 0) {
-    int band = h / 3;
-    tft.fillRect(x + 1, y + 1, w - 2, band - 1, 0x7DDF); // Light Blue
-    tft.fillRect(x + 1, y + band, w - 2, band, 0xFFFF); // White
-    tft.fillRect(x + 1, y + band * 2, w - 2, h - band * 2 - 1, 0x7DDF); // Light Blue
-    tft.fillCircle(x + w / 2, y + h / 2, band / 4, 0xFEE0); // Yellow Sun
-  }
-  else if (strcmp(country, "AUT") == 0) {
-    int band = h / 3;
-    tft.fillRect(x + 1, y + 1, w - 2, band - 1, 0xF800); // Red
-    tft.fillRect(x + 1, y + band, w - 2, band, 0xFFFF); // White
-    tft.fillRect(x + 1, y + band * 2, w - 2, h - band * 2 - 1, 0xF800); // Red
-  }
-  else if (strcmp(country, "FRA") == 0) {
-    int band = w / 3;
-    tft.fillRect(x + 1, y + 1, band - 1, h - 2, 0x001F); // Blue
-    tft.fillRect(x + band, y + 1, band, h - 2, 0xFFFF); // White
-    tft.fillRect(x + band * 2, y + 1, w - band * 2 - 1, h - 2, 0xF800); // Red
-  }
-  else if (strcmp(country, "GER") == 0) {
-    int band = h / 3;
-    tft.fillRect(x + 1, y + 1, w - 2, band - 1, 0x0000); // Black
-    tft.fillRect(x + 1, y + band, w - 2, band, 0xF800); // Red
-    tft.fillRect(x + 1, y + band * 2, w - 2, h - band * 2 - 1, 0xFD00); // Gold
-  }
-  else if (strcmp(country, "ESP") == 0) {
-    int band = h / 4;
-    tft.fillRect(x + 1, y + 1, w - 2, band - 1, 0xF800); // Red
-    tft.fillRect(x + 1, y + band, w - 2, band * 2, 0xFD00); // Yellow
-    tft.fillRect(x + 1, y + band * 3, w - 2, h - band * 3 - 1, 0xF800); // Red
-    tft.fillRect(x + w / 4, y + band + 2, 2, band, 0xF800); // Coat of arms dot
-  }
-  else if (strcmp(country, "ITA") == 0) {
-    int band = w / 3;
-    tft.fillRect(x + 1, y + 1, band - 1, h - 2, 0x03E0); // Green
-    tft.fillRect(x + band, y + 1, band, h - 2, 0xFFFF); // White
-    tft.fillRect(x + band * 2, y + 1, w - band * 2 - 1, h - 2, 0xF800); // Red
-  }
-  else if (strcmp(country, "MEX") == 0) {
-    int band = w / 3;
-    tft.fillRect(x + 1, y + 1, band - 1, h - 2, 0x03E0); // Green
-    tft.fillRect(x + band, y + 1, band, h - 2, 0xFFFF); // White
-    tft.fillRect(x + band * 2, y + 1, w - band * 2 - 1, h - 2, 0xF800); // Red
-    tft.fillRect(x + band + band/2 - 1, y + h/2 - 1, 3, 3, 0x7BEF); // Brown emblem dot
-  }
-  else if (strcmp(country, "POL") == 0) {
-    tft.fillRect(x + 1, y + 1, w - 2, h/2 - 1, 0xFFFF); // White
-    tft.fillRect(x + 1, y + h/2, w - 2, h - h/2 - 1, 0xF800); // Red
-  }
-  else if (strcmp(country, "BRA") == 0) {
-    tft.fillRect(x + 1, y + 1, w - 2, h - 2, 0x03E0); // Green
-    tft.fillTriangle(x + w/2, y + 2, x + 2, y + h/2, x + w - 2, y + h/2, 0xFD00);
-    tft.fillTriangle(x + w/2, y + h - 2, x + 2, y + h/2, x + w - 2, y + h/2, 0xFD00);
-    tft.fillCircle(x + w/2, y + h/2, h/5, 0x001F); // Blue disc
-  }
-  else if (strcmp(country, "NOR") == 0) {
-    tft.fillRect(x + 1, y + 1, w - 2, h - 2, 0xF800); // Red
-    tft.fillRect(x + w/3 - 1, y + 1, 3, h - 2, 0xFFFF); // White cross V
-    tft.fillRect(x + 1, y + h/2 - 1, w - 2, 3, 0xFFFF); // White cross H
-    tft.fillRect(x + w/3, y + 1, 1, h - 2, 0x001F); // Blue V
-    tft.fillRect(x + 1, y + h/2, w - 2, 1, 0x001F); // Blue H
-  }
-  else if (strcmp(country, "SEN") == 0) {
-    int band = w / 3;
-    tft.fillRect(x + 1, y + 1, band - 1, h - 2, 0x03E0); // Green
-    tft.fillRect(x + band, y + 1, band, h - 2, 0xFD00); // Yellow
-    tft.fillRect(x + band * 2, y + 1, w - band * 2 - 1, h - 2, 0xF800); // Red
-    tft.fillCircle(x + band + band/2, y + h/2, 2, 0x03E0); // Green star
-  }
-  else if (strcmp(country, "ALG") == 0) {
-    tft.fillRect(x + 1, y + 1, w/2 - 1, h - 2, 0x03E0); // Green
-    tft.fillRect(x + w/2, y + 1, w - w/2 - 1, h - 2, 0xFFFF); // White
-    tft.fillCircle(x + w/2, y + h/2, h/4, 0xF800); // Red crescent
-    tft.fillCircle(x + w/2 + 2, y + h/2, h/4 - 1, 0xFFFF); // White cut
-    tft.fillCircle(x + w/2 + 1, y + h/2, 2, 0xF800); // Red star
-  }
-  else if (strcmp(country, "JOR") == 0) {
-    int band = h / 3;
-    tft.fillRect(x + 1, y + 1, w - 2, band - 1, 0x0000); // Black
-    tft.fillRect(x + 1, y + band, w - 2, band, 0xFFFF); // White
-    tft.fillRect(x + 1, y + band * 2, w - 2, h - band * 2 - 1, 0x03E0); // Green
-    tft.fillTriangle(x + 1, y + 1, x + w/3, y + h/2, x + 1, y + h - 2, 0xF800); // Red hoist
-    tft.fillCircle(x + w/10, y + h/2, 1, 0xFFFF); // White star
-  }
-  else if (strcmp(country, "IRQ") == 0) {
-    int band = h / 3;
-    tft.fillRect(x + 1, y + 1, w - 2, band - 1, 0xF800); // Red
-    tft.fillRect(x + 1, y + band, w - 2, band, 0xFFFF); // White
-    tft.fillRect(x + 1, y + band * 2, w - 2, h - band * 2 - 1, 0x0000); // Black
-    tft.fillRect(x + w/2 - 2, y + band + 2, 4, h/3 - 4, 0x03E0); // Green symbol
-  }
-  else if (strcmp(country, "CZE") == 0) {
-    tft.fillRect(x + 1, y + 1, w - 2, h/2 - 1, 0xFFFF); // White
-    tft.fillRect(x + 1, y + h/2, w - 2, h - h/2 - 1, 0xF800); // Red
-    tft.fillTriangle(x + 1, y + 1, x + w/2, y + h/2, x + 1, y + h - 2, 0x001F); // Blue hoist
-  }
-  else if (strcmp(country, "KOR") == 0) {
-    tft.fillRect(x + 1, y + 1, w - 2, h - 2, 0xFFFF); // White
-    tft.fillCircle(x + w/2, y + h/2, h/4, 0xF800); // Red top
-    tft.fillRect(x + w/2 - h/4, y + h/2, h/2, 2, 0x001F); // Blue line
-    tft.fillCircle(x + w/2, y + h/2 + 2, 2, 0x001F); // Blue dot
-  }
-  else if (strcmp(country, "RSA") == 0) {
-    tft.fillRect(x + 1, y + 1, w - 2, h/2 - 1, 0xF800); // Red
-    tft.fillRect(x + 1, y + h/2, w - 2, h - h/2 - 1, 0x001F); // Blue
-    tft.fillRect(x + 1, y + h/2 - 1, w - 2, 2, 0xFFFF); // White
-    tft.fillTriangle(x + 1, y + 1, x + w/2, y + h/2, x + 1, y + h - 2, 0x03E0); // Green
-    tft.drawTriangle(x + 1, y + 1, x + w/2 + 1, y + h/2, x + 1, y + h - 2, 0xFD00); // Yellow
-  }
-  else {
-    // Generic / Fallback Flag: striped grey and white
-    tft.fillRect(x + 1, y + 1, w - 2, h - 2, 0x5AEB);
-    tft.drawLine(x + 1, y + 1, x + w - 2, y + h - 2, 0xFFFF);
+  tft.drawRect(x, y, w, h, 0x5AEB);
+  tft.fillRect(x+1, y+1, w-2, h-2, 0xFFFF);
+
+  if (strcmp(country,"ARG")==0) {
+    int b=h/3; tft.fillRect(x+1,y+1,w-2,b-1,0x7DDF); tft.fillRect(x+1,y+b,w-2,b,0xFFFF); tft.fillRect(x+1,y+b*2,w-2,h-b*2-1,0x7DDF); tft.fillCircle(x+w/2,y+h/2,b/4,0xFEE0);
+  } else if (strcmp(country,"AUT")==0) {
+    int b=h/3; tft.fillRect(x+1,y+1,w-2,b-1,0xF800); tft.fillRect(x+1,y+b,w-2,b,0xFFFF); tft.fillRect(x+1,y+b*2,w-2,h-b*2-1,0xF800);
+  } else if (strcmp(country,"FRA")==0) {
+    int b=w/3; tft.fillRect(x+1,y+1,b-1,h-2,0x001F); tft.fillRect(x+b,y+1,b,h-2,0xFFFF); tft.fillRect(x+b*2,y+1,w-b*2-1,h-2,0xF800);
+  } else if (strcmp(country,"GER")==0) {
+    int b=h/3; tft.fillRect(x+1,y+1,w-2,b-1,0x0000); tft.fillRect(x+1,y+b,w-2,b,0xF800); tft.fillRect(x+1,y+b*2,w-2,h-b*2-1,0xFD00);
+  } else if (strcmp(country,"ESP")==0) {
+    int b=h/4; tft.fillRect(x+1,y+1,w-2,b-1,0xF800); tft.fillRect(x+1,y+b,w-2,b*2,0xFD00); tft.fillRect(x+1,y+b*3,w-2,h-b*3-1,0xF800);
+  } else if (strcmp(country,"ITA")==0) {
+    int b=w/3; tft.fillRect(x+1,y+1,b-1,h-2,0x03E0); tft.fillRect(x+b,y+1,b,h-2,0xFFFF); tft.fillRect(x+b*2,y+1,w-b*2-1,h-2,0xF800);
+  } else if (strcmp(country,"MEX")==0) {
+    int b=w/3; tft.fillRect(x+1,y+1,b-1,h-2,0x03E0); tft.fillRect(x+b,y+1,b,h-2,0xFFFF); tft.fillRect(x+b*2,y+1,w-b*2-1,h-2,0xF800); tft.fillRect(x+b+b/2-1,y+h/2-1,3,3,0x7BEF);
+  } else if (strcmp(country,"POL")==0) {
+    tft.fillRect(x+1,y+1,w-2,h/2-1,0xFFFF); tft.fillRect(x+1,y+h/2,w-2,h-h/2-1,0xF800);
+  } else if (strcmp(country,"BRA")==0) {
+    tft.fillRect(x+1,y+1,w-2,h-2,0x03E0); tft.fillTriangle(x+w/2,y+2,x+2,y+h/2,x+w-2,y+h/2,0xFD00); tft.fillTriangle(x+w/2,y+h-2,x+2,y+h/2,x+w-2,y+h/2,0xFD00); tft.fillCircle(x+w/2,y+h/2,h/5,0x001F);
+  } else if (strcmp(country,"NOR")==0) {
+    tft.fillRect(x+1,y+1,w-2,h-2,0xF800); tft.fillRect(x+w/3-1,y+1,3,h-2,0xFFFF); tft.fillRect(x+1,y+h/2-1,w-2,3,0xFFFF); tft.fillRect(x+w/3,y+1,1,h-2,0x001F); tft.fillRect(x+1,y+h/2,w-2,1,0x001F);
+  } else if (strcmp(country,"SEN")==0) {
+    int b=w/3; tft.fillRect(x+1,y+1,b-1,h-2,0x03E0); tft.fillRect(x+b,y+1,b,h-2,0xFD00); tft.fillRect(x+b*2,y+1,w-b*2-1,h-2,0xF800); tft.fillCircle(x+b+b/2,y+h/2,2,0x03E0);
+  } else if (strcmp(country,"ALG")==0) {
+    tft.fillRect(x+1,y+1,w/2-1,h-2,0x03E0); tft.fillRect(x+w/2,y+1,w-w/2-1,h-2,0xFFFF); tft.fillCircle(x+w/2,y+h/2,h/4,0xF800); tft.fillCircle(x+w/2+2,y+h/2,h/4-1,0xFFFF); tft.fillCircle(x+w/2+1,y+h/2,2,0xF800);
+  } else if (strcmp(country,"JOR")==0) {
+    int b=h/3; tft.fillRect(x+1,y+1,w-2,b-1,0x0000); tft.fillRect(x+1,y+b,w-2,b,0xFFFF); tft.fillRect(x+1,y+b*2,w-2,h-b*2-1,0x03E0); tft.fillTriangle(x+1,y+1,x+w/3,y+h/2,x+1,y+h-2,0xF800); tft.fillCircle(x+w/10,y+h/2,1,0xFFFF);
+  } else if (strcmp(country,"IRQ")==0) {
+    int b=h/3; tft.fillRect(x+1,y+1,w-2,b-1,0xF800); tft.fillRect(x+1,y+b,w-2,b,0xFFFF); tft.fillRect(x+1,y+b*2,w-2,h-b*2-1,0x0000); tft.fillRect(x+w/2-2,y+b+2,4,h/3-4,0x03E0);
+  } else if (strcmp(country,"CZE")==0) {
+    tft.fillRect(x+1,y+1,w-2,h/2-1,0xFFFF); tft.fillRect(x+1,y+h/2,w-2,h-h/2-1,0xF800); tft.fillTriangle(x+1,y+1,x+w/2,y+h/2,x+1,y+h-2,0x001F);
+  } else if (strcmp(country,"KOR")==0) {
+    tft.fillRect(x+1,y+1,w-2,h-2,0xFFFF); tft.fillCircle(x+w/2,y+h/2,h/4,0xF800); tft.fillRect(x+w/2-h/4,y+h/2,h/2,2,0x001F); tft.fillCircle(x+w/2,y+h/2+2,2,0x001F);
+  } else if (strcmp(country,"RSA")==0) {
+    tft.fillRect(x+1,y+1,w-2,h/2-1,0xF800); tft.fillRect(x+1,y+h/2,w-2,h-h/2-1,0x001F); tft.fillRect(x+1,y+h/2-1,w-2,2,0xFFFF); tft.fillTriangle(x+1,y+1,x+w/2,y+h/2,x+1,y+h-2,0x03E0); tft.drawTriangle(x+1,y+1,x+w/2+1,y+h/2,x+1,y+h-2,0xFD00);
+  } else if (strcmp(country,"USA")==0) {
+    tft.fillRect(x+1,y+1,w-2,h-2,0xF800);
+    for (int s=0;s<h-2;s+=4) tft.drawFastHLine(x+1,y+1+s,w-2,0xFFFF);
+    tft.fillRect(x+1,y+1,w/3,h/2,0x001F);
+  } else if (strcmp(country,"ENG")==0) {
+    tft.fillRect(x+1,y+1,w-2,h-2,0xFFFF); tft.fillRect(x+w/2-1,y+1,3,h-2,0xF800); tft.fillRect(x+1,y+h/2-1,w-2,3,0xF800);
+  } else if (strcmp(country,"POR")==0) {
+    int b=w/3; tft.fillRect(x+1,y+1,b-1,h-2,0x03E0); tft.fillRect(x+b,y+1,w-b-1,h-2,0xF800); tft.fillCircle(x+b,y+h/2,h/5,0xFD00);
+  } else if (strcmp(country,"NED")==0) {
+    int b=h/3; tft.fillRect(x+1,y+1,w-2,b-1,0xF800); tft.fillRect(x+1,y+b,w-2,b,0xFFFF); tft.fillRect(x+1,y+b*2,w-2,h-b*2-1,0x001F);
+  } else if (strcmp(country,"BEL")==0) {
+    int b=w/3; tft.fillRect(x+1,y+1,b-1,h-2,0x0000); tft.fillRect(x+b,y+1,b,h-2,0xFD00); tft.fillRect(x+b*2,y+1,w-b*2-1,h-2,0xF800);
+  } else if (strcmp(country,"JPN")==0) {
+    tft.fillRect(x+1,y+1,w-2,h-2,0xFFFF); tft.fillCircle(x+w/2,y+h/2,h/3,0xF800);
+  } else if (strcmp(country,"MAR")==0) {
+    tft.fillRect(x+1,y+1,w-2,h-2,0xF800); tft.drawCircle(x+w/2,y+h/2,h/4,0x03E0);
+  } else if (strcmp(country,"COL")==0) {
+    int b=h/3; tft.fillRect(x+1,y+1,w-2,b*2,0xFD00); tft.fillRect(x+1,y+b*2,w-2,b/2,0x001F); tft.fillRect(x+1,y+b*2+b/2,w-2,h-b*2-b/2-1,0xF800);
+  } else if (strcmp(country,"ARG")==0) {
+    int b=h/3; tft.fillRect(x+1,y+1,w-2,b-1,0x7DDF); tft.fillRect(x+1,y+b,w-2,b,0xFFFF); tft.fillRect(x+1,y+b*2,w-2,h-b*2-1,0x7DDF); tft.fillCircle(x+w/2,y+h/2,b/4,0xFEE0);
+  } else {
+    // Generic fallback
+    tft.fillRect(x+1,y+1,w-2,h-2,0x5AEB);
+    tft.drawLine(x+1,y+1,x+w-2,y+h-2,0xFFFF);
   }
 }
 
-// ==========================================
-// STRING CENTERING HELPER
-// ==========================================
+// ============================================================
+// CENTERED TEXT HELPER
+// ============================================================
 void drawCenteredString(const char* buf, int y, int size, uint16_t color, uint16_t bg) {
-  int len = strlen(buf);
-  int charWidth = 6 * size;
-  int x = 160 - (len * charWidth) / 2;
-  if (x < 16) x = 16; // Bound limits
+  int len  = strlen(buf);
+  int cw   = 6 * size;
+  int x    = 160 - (len * cw) / 2;
+  if (x < 16) x = 16;
   tft.setTextSize(size);
   tft.setTextColor(color, bg);
   tft.setCursor(x, y);
